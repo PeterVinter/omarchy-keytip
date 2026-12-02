@@ -68,7 +68,7 @@ cat >"$tmp/bin/hyprctl" <<'SH'
 f=$FAKE
 case "$1 $2" in
 "binds -j") [[ -e $f/down ]] && exit 2; cat "$f/binds.json" ;;
-"reload ") [[ -e $f/edit-during-reload ]] && printf 'o.bind("SUPER + Q", "Close", {})\n' >>"$XDG_CONFIG_HOME/hypr/bindings.lua"
+"reload ") [[ -e $f/edit-during-reload ]] && printf 'o.bind("SUPER + W", "Edited meanwhile", {})\n' >>"$XDG_CONFIG_HOME/hypr/bindings.lua" && rm -f "$f/edit-during-reload"
   [[ -e $f/reload-fails ]] && exit 1; [[ -e $f/after.json ]] && cp "$f/after.json" "$f/binds.json"; echo ok ;;
 "configerrors ") [[ -e $f/errors-fail ]] && exit 1; [[ -e $f/errors ]] && cat "$f/errors" ;;
 esac
@@ -124,7 +124,7 @@ reset; after_k; echo "line 3: syntax error" >"$tmp/fake/errors"; run_add "SUPER 
 
 # An edit saved while Hyprland reloads must survive the roll back.
 reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-during-reload"; run_add "SUPER + SHIFT + K"; rc=$?
-((rc == 1)) && grep -q 'SUPER + Q' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'SUPER + SHIFT + K\|added by Keytip' "$tmp/xdg/hypr/bindings.lua" \
+((rc == 1)) && grep -q 'Edited meanwhile' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'SUPER + SHIFT + K\|added by Keytip' "$tmp/xdg/hypr/bindings.lua" \
   && grep -q 'bindings.lua restored' <<<"$OUT"; check "a roll back keeps an edit saved during the reload and removes only its own lines" $?
 
 # If the file cannot be put back, the message must not say it was.

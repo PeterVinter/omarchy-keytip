@@ -68,7 +68,8 @@ cat >"$tmp/bin/hyprctl" <<'SH'
 f=$FAKE
 case "$1 $2" in
 "binds -j") [[ -e $f/down ]] && exit 2; cat "$f/binds.json" ;;
-"reload ") [[ -e $f/reload-fails ]] && exit 1; [[ -e $f/after.json ]] && cp "$f/after.json" "$f/binds.json"; echo ok ;;
+"reload ") [[ -e $f/edit-during-reload ]] && printf 'o.bind("SUPER + Q", "Close", {})\n' >>"$XDG_CONFIG_HOME/hypr/bindings.lua"
+  [[ -e $f/reload-fails ]] && exit 1; [[ -e $f/after.json ]] && cp "$f/after.json" "$f/binds.json"; echo ok ;;
 "configerrors ") [[ -e $f/errors-fail ]] && exit 1; [[ -e $f/errors ]] && cat "$f/errors" ;;
 esac
 exit 0
@@ -77,8 +78,8 @@ chmod +x "$tmp/bin/hyprctl"
 
 original=$'o.bind("SUPER + Y", "Yazi", { launch = "yazi" })\n'
 run_add() { # keys; env FAKE, XDG_* set by caller
-  PATH="$tmp/bin:$PATH" FAKE="$tmp/fake" XDG_CONFIG_HOME="$tmp/xdg" XDG_STATE_HOME="$tmp/state" \
-    "$here/add-binding" "$1" "Test app" "testapp" >/dev/null 2>&1
+  OUT=$(PATH="$tmp/bin:$PATH" FAKE="$tmp/fake" XDG_CONFIG_HOME="$tmp/xdg" XDG_STATE_HOME="$tmp/state" \
+    "$here/add-binding" "$1" "Test app" "testapp" 2>&1 >/dev/null)
 }
 reset() { # [file content]
   [[ -n $1 ]] && original=$1
@@ -120,6 +121,16 @@ reset; after_k; touch "$tmp/fake/errors-fail"; run_add "SUPER + SHIFT + K"; rc=$
 
 reset; after_k; echo "line 3: syntax error" >"$tmp/fake/errors"; run_add "SUPER + SHIFT + K"; rc=$?
 ((rc == 1)) && unchanged; check "rolls back when Hyprland reports a config error" $?
+
+# An edit saved while Hyprland reloads must survive the roll back.
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-during-reload"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && grep -q 'SUPER + Q' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'SUPER + SHIFT + K\|added by Keytip' "$tmp/xdg/hypr/bindings.lua" \
+  && grep -q 'bindings.lua restored' <<<"$OUT"; check "a roll back keeps an edit saved during the reload and removes only its own lines" $?
+
+# If the file cannot be put back, the message must not say it was.
+reset; after_k; touch "$tmp/fake/reload-fails"; chmod a-w "$tmp/xdg/hypr"; run_add "SUPER + SHIFT + K"; rc=$?
+chmod u+w "$tmp/xdg/hypr"
+((rc == 1)) && grep -q 'could NOT restore' <<<"$OUT" && ! grep -q 'bindings.lua restored' <<<"$OUT"; check "says so when the file could not be put back" $?
 
 echo
 ((failures == 0)) && echo "all passed" || { echo "$failures failed"; exit 1; }

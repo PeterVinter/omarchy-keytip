@@ -4,7 +4,8 @@
 #
 # Appends   o.bind("<keys>", "<name>", { launch = "<command>" })   to
 # ~/.config/hypr/bindings.lua, reloads Hyprland, and puts the file back if
-# the reload reports a config error. The previous file is kept as
+# the reload reports a config error (taking out only its own lines if the file
+# changed meanwhile). The previous file is kept as
 # ~/.local/state/peter.keytip/bindings.lua.before.
 #
 # Exit: 0 added, 1 refused or rolled back.
@@ -82,26 +83,53 @@ cp -p "$file" "$backup" || fail "could not back up $file"
 
 printf '\n-- %s (added by Keytip)\n%s\n' "$name" "$line" >>"$file" || fail "could not write $file"
 
+# What the file looks like right after our write. If it still looks like this
+# when something fails, nobody has touched it since and the backup is exact.
+written="$state/bindings.lua.written"
+cp -p "$file" "$written" || fail "could not record $file"
+
+# Put things back. If the file is still exactly what we wrote, the backup goes
+# back. If it changed meanwhile (an editor saved during the reload), the backup
+# would erase that edit, so only our own two lines are taken out of the file as
+# it is now. The new content is written beside the file and moved into place;
+# the result is checked, and the caller says "restored" only if it is true.
 restore() {
-  cp -p "$backup" "$file"
+  local target tmpf
+  target=$(readlink -f "$file") || return 1
+  tmpf=$(mktemp "$target.keytip.XXXXXX") || return 1
+  cp -p "$target" "$tmpf" || { rm -f "$tmpf"; return 1; }
+  if cmp -s "$target" "$written"; then
+    cat "$backup" >"$tmpf" || { rm -f "$tmpf"; return 1; }
+  else
+    grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$target" >"$tmpf"
+    (($? <= 1)) || { rm -f "$tmpf"; return 1; }
+  fi
+  mv -f "$tmpf" "$target" || { rm -f "$tmpf"; return 1; }
+  ! grep -qxF "$line" "$target" || return 1
   hyprctl reload >/dev/null 2>&1
+  return 0
+}
+
+# Roll back, then say what is true: restored, or not.
+undo_and_fail() {
+  if restore; then
+    fail "$1; bindings.lua restored"
+  fi
+  fail "$1; could NOT restore bindings.lua. Remove the lines marked \"added by Keytip\" by hand (backup: $backup)"
 }
 
 # Success needs three things: the reload ran, Hyprland reports no config
 # error (and answered the question), and the new bind is live. Anything else,
 # including Hyprland not answering, puts the file back.
 if ! hyprctl reload >/dev/null 2>&1; then
-  restore
-  fail "Hyprland did not answer the reload; bindings.lua restored"
+  undo_and_fail "Hyprland did not answer the reload"
 fi
 
 if ! errors=$(hyprctl configerrors 2>/dev/null); then
-  restore
-  fail "could not read Hyprland's config errors; bindings.lua restored"
+  undo_and_fail "could not read Hyprland's config errors"
 fi
 if [[ -n ${errors//[[:space:]]/} ]]; then
-  restore
-  fail "Hyprland rejected the binding; bindings.lua restored"
+  undo_and_fail "Hyprland rejected the binding"
 fi
 
 live=1
@@ -110,8 +138,7 @@ for _ in 1 2 3 4 5; do
   sleep 0.2
 done
 if ((live != 0)); then
-  restore
-  fail "the binding did not become active; bindings.lua restored"
+  undo_and_fail "the binding did not become active"
 fi
 
 exit 0

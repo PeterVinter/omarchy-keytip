@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3
+
+Fixes the Low finding from the review of 1.0.2 (`add-binding`).
+
+- **A roll back no longer erases an edit saved meanwhile.** When `add-binding` has to undo its change, it checks that `bindings.lua` is still exactly what it wrote. If it is, the backup goes back as before. If the file changed during the reload (an editor saved, another tool wrote), only Keytip's own two lines are removed from the file as it is now. The new content is written next to the file and moved into place, and the result is checked.
+- **The message is true.** "bindings.lua restored" is shown only when the restore worked. If it did not, the message says "could NOT restore", names the lines to remove by hand and points to the backup.
+- Tests: an edit saved during the reload survives a roll back; a restore that cannot be done is reported as such.
+
 ## 1.0.2
 
 Fixes the three Low findings from the review of 1.0.1.

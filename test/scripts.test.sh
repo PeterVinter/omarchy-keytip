@@ -68,8 +68,14 @@ cat >"$tmp/bin/hyprctl" <<'SH'
 f=$FAKE
 case "$1 $2" in
 "binds -j") [[ -e $f/down ]] && exit 2; cat "$f/binds.json" ;;
-"reload ") [[ -e $f/edit-during-reload ]] && printf 'o.bind("SUPER + W", "Edited meanwhile", {})\n' >>"$XDG_CONFIG_HOME/hypr/bindings.lua" && rm -f "$f/edit-during-reload"
-  [[ -e $f/reload-fails ]] && exit 1; [[ -e $f/after.json ]] && cp "$f/after.json" "$f/binds.json"; echo ok ;;
+"reload ") touch "$f/reloaded"; [[ -e $f/slow-reload ]] && sleep 1; [[ -e $f/lock-dir-on-reload ]] && chmod a-w "$XDG_CONFIG_HOME/hypr"
+  [[ -e $f/edit-during-reload ]] && printf 'o.bind("SUPER + W", "Edited meanwhile", {})\n' >>"$XDG_CONFIG_HOME/hypr/bindings.lua" && rm -f "$f/edit-during-reload"
+  [[ -e $f/reload-fails ]] && exit 1; [[ -e $f/after.json ]] && cp "$f/after.json" "$f/binds.json"
+  if [[ -e $f/derive-binds ]]; then # live binds follow the file, like the real thing
+    grep -o 'SUPER + SHIFT + [A-Z]"' "$XDG_CONFIG_HOME/hypr/bindings.lua" | sed 's/.*+ \(.\)"/\1/' \
+      | jq -R '{modmask: 65, key: .}' | jq -s '. + [{modmask: 64, key: "Y"}]' >"$f/binds.json"
+  fi
+  echo ok ;;
 "configerrors ") [[ -e $f/errors-fail ]] && exit 1; [[ -e $f/errors ]] && cat "$f/errors" ;;
 esac
 exit 0
@@ -77,17 +83,22 @@ SH
 chmod +x "$tmp/bin/hyprctl"
 
 # A mv that saves an edit into the target right before the atomic swap: the
-# window between reading the file and replacing it.
+# window between reading the file and replacing it. "append" flags act on the
+# swap that publishes the binding (before the reload), "restore" flags on the
+# swap that rolls it back (after the reload).
 cat >"$tmp/bin/mv" <<'SH'
 #!/bin/bash
-if [[ $1 == --exchange && -e $FAKE/edit-before-swap ]]; then
-  # An editor writes its whole buffer: the first save's line is always there.
-  grep -qF 'Saved in the window' "$3" || printf 'o.bind("SUPER + V", "Saved in the window", {})\n' >>"$3"
-  if [[ -e $FAKE/edit-before-swap-twice && ! -e $FAKE/edited-once ]]; then
-    touch "$FAKE/edited-once"
-  else
-    [[ -e $FAKE/edited-once ]] && printf 'o.bind("SUPER + B", "Saved again", {})\n' >>"$3"
-    rm -f "$FAKE/edit-before-swap"
+if [[ $1 == --exchange ]]; then
+  phase=append; [[ -e $FAKE/reloaded ]] && phase=restore
+  if [[ -e $FAKE/edit-before-$phase-swap ]]; then
+    # An editor writes its whole buffer: the first save's line is always there.
+    grep -qF 'Saved in the window' "$3" || printf 'o.bind("SUPER + V", "Saved in the window", {})\n' >>"$3"
+    if [[ -e $FAKE/edit-before-$phase-swap-twice && ! -e $FAKE/edited-once ]]; then
+      touch "$FAKE/edited-once"
+    else
+      [[ -e $FAKE/edited-once ]] && printf 'o.bind("SUPER + B", "Saved again", {})\n' >>"$3"
+      rm -f "$FAKE/edit-before-$phase-swap"
+    fi
   fi
 fi
 exec /usr/bin/mv "$@"
@@ -101,7 +112,7 @@ run_add() { # keys; env FAKE, XDG_* set by caller
 }
 reset() { # [file content]
   [[ -n $1 ]] && original=$1
-  rm -rf "$tmp/fake" && mkdir -p "$tmp/fake" "$tmp/xdg/hypr"
+  rm -rf "$tmp/state" "$tmp/fake" && mkdir -p "$tmp/fake" "$tmp/xdg/hypr"
   printf '%s' "$original" >"$tmp/xdg/hypr/bindings.lua"
   echo '[{"modmask":64,"key":"Y"}]' >"$tmp/fake/binds.json"
 }
@@ -146,25 +157,78 @@ reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-during-reload"; r
   && grep -q 'bindings.lua restored' <<<"$OUT"; check "a roll back keeps an edit saved during the reload and removes only its own lines" $?
 
 # If the file cannot be put back, the message must not say it was.
-reset; after_k; touch "$tmp/fake/reload-fails"; chmod a-w "$tmp/xdg/hypr"; run_add "SUPER + SHIFT + K"; rc=$?
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/lock-dir-on-reload"; run_add "SUPER + SHIFT + K"; rc=$?
 chmod u+w "$tmp/xdg/hypr"
 ((rc == 1)) && grep -q 'could NOT restore' <<<"$OUT" && ! grep -q 'bindings.lua restored' <<<"$OUT"; check "says so when the file could not be put back" $?
 
 # A save in the window between reading the file and swapping it in (the race
 # the 1.0.3 review found) must survive too, however many times it happens.
-reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-restore-swap"; run_add "SUPER + SHIFT + K"; rc=$?
 ((rc == 1)) && grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" \
   && grep -q 'bindings.lua restored' <<<"$OUT"; check "a save between reading and replacing the file is kept" $?
 
-reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-swap" "$tmp/fake/edit-before-swap-twice"; run_add "SUPER + SHIFT + K"; rc=$?
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-restore-swap" "$tmp/fake/edit-before-restore-swap-twice"; run_add "SUPER + SHIFT + K"; rc=$?
 grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" && grep -q 'Saved again' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua"; check "two saves in the window are both kept" $?
 
 [[ -z $(ls "$tmp/xdg/hypr" | grep keytip) ]]; check "no temporary files are left beside bindings.lua" $?
 
+# The 1.0.4 review: a save between the helper's read of the file and its
+# publication must never be taken for Keytip's own output, and a later
+# roll back must not put an older backup over it.
+reset; after_k; touch "$tmp/fake/edit-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" && grep -q 'o.bind("SUPER + SHIFT + K"' "$tmp/xdg/hypr/bindings.lua"; check "a save before the binding is published is kept alongside it" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" \
+  && grep -q '^keytip-result: restored$' <<<"$OUT"; check "a roll back after such a save keeps it and removes only the binding" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-append-swap" "$tmp/fake/edit-before-append-swap-twice"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" && grep -q 'Saved again' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua"; check "two saves before the binding is published are both kept" $?
+
+reset; after_k; touch "$tmp/fake/edit-before-append-swap"; run_add "SUPER + SHIFT + K"
+b=$(ls -d "$tmp/state/peter.keytip"/change.* | head -1)
+grep -q 'Saved in the window' "$b/bindings.lua.before" && ! grep -q 'added by Keytip' "$b/bindings.lua.before"; check "the backup is exactly the file the change was built from" $?
+[[ ! -e $b/bindings.lua.written ]]; check "the published copy is not left behind" $?
+
+# A save that already holds the key, landing before the swap: refuse, keep it.
+reset; after_k; touch "$tmp/fake/edit-key-before-append-swap"
+mv "$tmp/bin/mv" "$tmp/bin/mv.orig"
+cat >"$tmp/bin/mv" <<'SH'
+#!/bin/bash
+if [[ $1 == --exchange && -e $FAKE/edit-key-before-append-swap ]]; then
+  printf 'o.bind("SUPER + SHIFT + K", "Added by hand", {})\n' >>"$3"
+  rm -f "$FAKE/edit-key-before-append-swap"
+fi
+exec /usr/bin/mv "$@"
+SH
+chmod +x "$tmp/bin/mv"
+run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && grep -q 'Added by hand' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" \
+  && grep -q '^keytip-result: unchanged$' <<<"$OUT"; check "a save that binds the same key meanwhile is kept and the binding refused" $?
+mv "$tmp/bin/mv.orig" "$tmp/bin/mv"
+
+# Two runs at once never share a backup, and the second sees the first's lines.
+reset; touch "$tmp/fake/slow-reload" "$tmp/fake/derive-binds"
+( run_add "SUPER + SHIFT + K"; echo "$OUT" >"$tmp/out1" ) &
+sleep 0.3
+run_add "SUPER + SHIFT + L"; rc2=$?; OUT2=$OUT
+wait
+grep -q 'SUPER + SHIFT + K"' "$tmp/xdg/hypr/bindings.lua" && grep -q 'SUPER + SHIFT + L"' "$tmp/xdg/hypr/bindings.lua" && ((rc2 == 0)); check "two runs at once both add their binding" $?
+dirs=$(ls -d "$tmp/state/peter.keytip"/change.* | wc -l)
+((dirs == 2)); check "each run keeps its own recovery directory" $?
+second=$(grep -l 'SUPER + SHIFT + K"' "$tmp/state/peter.keytip"/change.*/bindings.lua.before | wc -l)
+((second == 1)); check "the second run's backup already holds the first run's binding" $?
+
+# Only the newest ten recovery directories are kept.
+reset; for i in $(seq 1 12); do mkdir -p "$tmp/state/peter.keytip/change.old$i"; touch -d "2020-01-$(printf %02d $i)" "$tmp/state/peter.keytip/change.old$i"; done
+after_k; run_add "SUPER + SHIFT + K"
+dirs=$(ls -d "$tmp/state/peter.keytip"/change.* | wc -l)
+((dirs == 10)) && [[ -n $(ls -d "$tmp/state/peter.keytip"/change.old12) && ! -e $tmp/state/peter.keytip/change.old1 ]]; check "only the newest ten recovery directories are kept" $?
+
 # The caller is told what is true about the file.
 reset; after_k; run_add "SUPER + Y"; grep -q '^keytip-result: unchanged$' <<<"$OUT"; check "reports unchanged when refused before writing" $?
 reset; after_k; touch "$tmp/fake/reload-fails"; run_add "SUPER + SHIFT + K"; grep -q '^keytip-result: restored$' <<<"$OUT"; check "reports restored after a roll back" $?
-reset; after_k; touch "$tmp/fake/reload-fails"; chmod a-w "$tmp/xdg/hypr"; run_add "SUPER + SHIFT + K"
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/lock-dir-on-reload"; run_add "SUPER + SHIFT + K"
 chmod u+w "$tmp/xdg/hypr"; grep -q '^keytip-result: not-restored$' <<<"$OUT"; check "reports not-restored when the file could not be put back" $?
 
 echo

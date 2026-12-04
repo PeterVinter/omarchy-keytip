@@ -79,7 +79,7 @@ Keytip writes to your configuration only when you click a suggested combination.
    o.bind("SUPER + SHIFT + D", "Media Player", { launch = "mpv --player-operation-mode=pseudo-gui --" })
    ```
 
-3. swaps the new file in with one atomic exchange. If you saved the file in the meantime, nothing is lost: the change is built again from your newer content. Then it runs `hyprctl reload`, and restores the backup (or, if you saved after the change, takes out only its own two lines) if the reload fails, Hyprland reports a config error or does not answer, or the new binding does not become active. Before step 1 it checks `hyprctl binds` and refuses a key that is already bound.
+3. swaps the new file in with one atomic exchange. If you saved the file in the meantime, nothing is lost: the change is built again from your newer content. Then it runs `hyprctl reload`, and restores the backup (or, if you saved after the change, takes out only its own two lines) if the reload fails, Hyprland reports a config error or does not answer, or the new binding does not become active. Before step 2 it checks `hyprctl binds` and refuses a key that is already bound.
 
 Nothing else is written outside `~/.local/state/peter.keytip/`. Keytip uses no network and needs no root.
 
@@ -88,7 +88,7 @@ To find shortcuts it loads `~/.config/hypr/hyprland.lua` in a separate `lua` pro
 ## Requirements
 
 - Omarchy 4.x with the Lua Hyprland config.
-- `lua`, `hyprctl`, `jq`, `bash` and `mv` from coreutils 9.5 or newer (for the atomic restore), all part of a standard Omarchy install.
+- `lua`, `hyprctl`, `jq`, `flock`, `bash` and `mv` from coreutils 9.5 or newer (for the atomic swap), all part of a standard Omarchy install.
 
 ## Settings
 

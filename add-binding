@@ -145,7 +145,7 @@ match_access() { # from to
   [[ $(access_meta "$1") == "$(access_meta "$2")" ]]
 }
 
-# swap_in <builder> <base-out> <made-out>
+# swap_in <builder> <base-out> <made-out> [<giveback-builder>]
 #
 # Changes bindings.lua without ever replacing a file we have not seen.
 #
@@ -169,11 +169,19 @@ match_access() { # from to
 # is the very file that was swapped in, and <base-out> the very file it was
 # built from.
 #
+# If the file keeps changing for five rounds in a row, the change is given up,
+# and the file must not be left in the state that suits us: with a
+# <giveback-builder> (the append, whose giveback is "no change") the next rounds
+# put the newest content we have seen back, without our change, and the return
+# is 4. Without one (the roll back) the same builder just gets five more rounds.
+#
 # Returns 0 done, 3 builder asked for no change (the file holds only content we
-# have seen, without our change), 1 failed (see $swap_touched, and the newest
+# have seen, without our change), 4 given up but the newest content is back in
+# the file and our change is not, 1 failed (see $swap_touched, and the newest
 # content that could not be placed is kept in $op/latest-edit.lua).
 swap_in() {
-  local build=$1 base_out=$2 made_out=$3
+  local build=$1 base_out=$2 made_out=$3 giveback=${4:-}
+  local giving=0
   local target cur expect tmpf made basef try rc refused=0 m1 m2 expect_meta made_meta
   target=$(readlink -f "$file") || return 1
   cur=$(mktemp "$target.keytip.XXXXXX") || return 1
@@ -194,7 +202,8 @@ swap_in() {
   cp -p -- "$cur" "$expect" || { clean; return 1; }
   match_access "$target" "$cur" || { clean; return 1; }
 
-  for try in 1 2 3 4 5; do
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    if ((try == 6)) && [[ -n $giveback ]]; then build=$giveback; giving=1; fi
     tmpf=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
     made=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
     basef=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
@@ -228,6 +237,7 @@ swap_in() {
       [[ -n $base_out ]] && cp -p "$basef" "$base_out"
       [[ -n $made_out ]] && cp -p "$made" "$made_out"
       clean
+      ((giving)) && return 4
       ((refused)) && return 3
       return 0
     fi
@@ -240,10 +250,18 @@ swap_in() {
     expect_meta=$made_meta
     tmpf= made= basef=
   done
-  # Five changes in a row: give up and say so. The latest edit is in $cur.
+  # Ten rounds without a quiet moment: give up and say so. The latest edit is in $cur.
   cp -p "$cur" "$op/latest-edit.lua"
   clean
   return 1
+}
+
+# The giveback of the append: the content as it is, without our lines.
+build_keep() { # current new base
+  # The newest content can hold our two lines from a stale round: take them out.
+  grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$1" >"$3"
+  (($? <= 1)) || return 1
+  cat -- "$3" >"$2"
 }
 
 # The change: our two lines at the end, unless the key turned up meanwhile.
@@ -272,10 +290,14 @@ build_restore() { # current new
 
 # The file is about to change; the result stays not-restored until a restore
 # works, unless the very first exchange never happened.
-swap_in build_append "$backup" "$written"
+swap_in build_append "$backup" "$written" build_keep
 case $? in
 0) ;;
 3) fail "$keys is already bound in $file" ;;
+4)
+  swap_touched=0 # our change is out of the file again, and the newest save is in it
+  fail "the file kept changing, so nothing was added; your latest save is in $file (recovery files: $op)"
+  ;;
 *)
   ((swap_touched)) && result=not-restored
   fail "could not write $file (recovery files: $op)"

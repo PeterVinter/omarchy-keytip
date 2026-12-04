@@ -95,6 +95,16 @@ if [[ $1 == --exchange ]]; then
   if [[ -e $FAKE/chmod-before-$phase-swap ]]; then chmod 640 "$3"; rm -f "$FAKE/chmod-before-$phase-swap"; fi
   if [[ -e $FAKE/acl-before-$phase-swap ]]; then setfacl -m u:nobody:r "$3"; rm -f "$FAKE/acl-before-$phase-swap"; fi
   if [[ -e $FAKE/replace-before-$phase-swap ]]; then cp -p "$3" "$3.other" && /usr/bin/mv "$3.other" "$3"; rm -f "$FAKE/replace-before-$phase-swap"; fi
+  # A busy editor: every swap finds one more save, as many times as the flag file says.
+  if [[ -s $FAKE/edit-many-before-$phase-swap ]]; then
+    n=$(cat "$FAKE/edit-many-before-$phase-swap")
+    # An editor saves its whole buffer, which holds every save it made so far
+    # and knows nothing of what Keytip put in the file.
+    [[ -e $FAKE/buffer ]] || cp "$3" "$FAKE/buffer"
+    printf 'o.bind("SUPER + ALT + %s", "Busy save %s", {})\n' "$n" "$n" >>"$FAKE/buffer"
+    cp "$FAKE/buffer" "$3"
+    if ((n > 1)); then echo $((n - 1)) >"$FAKE/edit-many-before-$phase-swap"; else rm -f "$FAKE/edit-many-before-$phase-swap"; fi
+  fi
   if [[ -e $FAKE/edit-before-$phase-swap ]]; then
     # An editor writes its whole buffer: the first save's line is always there.
     grep -qF 'Saved in the window' "$3" || printf 'o.bind("SUPER + V", "Saved in the window", {})\n' >>"$3"
@@ -271,6 +281,18 @@ reset; after_k; setfacl -d -m u:nobody:rw "$tmp/xdg/hypr"; run_add "SUPER + SHIF
 # Hyprland that stalls must not hold the change for ever.
 reset; after_k; touch "$tmp/fake/hang-reload"; started=$SECONDS; HT=1 run_add "SUPER + SHIFT + K"; rc=$?
 ((rc == 1)) && unchanged && grep -q '^keytip-result: restored$' <<<"$OUT" && ((SECONDS - started < 10)); check "a reload that never answers is cut off and rolled back" $?
+
+# A file that changes on every swap for longer than the change can keep up with:
+# the change is given up, and what is left is the newest content without it.
+reset; after_k; echo 7 >"$tmp/fake/edit-many-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'SUPER + SHIFT + K"' "$tmp/xdg/hypr/bindings.lua" \
+  && [[ $(grep -c 'Busy save' "$tmp/xdg/hypr/bindings.lua") == 7 ]] && grep -q '^keytip-result: unchanged$' <<<"$OUT"; check "a change that cannot keep up gives back the newest content, every save kept" $?
+
+reset; after_k; echo 3 >"$tmp/fake/edit-many-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && bound_once && [[ $(grep -c 'Busy save' "$tmp/xdg/hypr/bindings.lua") == 3 ]]; check "a few busy saves in a row still end with the binding added and every save kept" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails"; echo 8 >"$tmp/fake/edit-many-before-restore-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" && [[ $(grep -c 'Busy save' "$tmp/xdg/hypr/bindings.lua") == 8 ]]; check "a roll back through many busy saves still removes only its own lines" $?
 
 # The caller is told what is true about the file.
 reset; after_k; run_add "SUPER + Y"; grep -q '^keytip-result: unchanged$' <<<"$OUT"; check "reports unchanged when refused before writing" $?

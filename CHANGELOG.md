@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.4
+
+Fixes the Low finding from the review of 1.0.3 (`add-binding`, `Service.qml`, `i18n/en.json`).
+
+- **A save during the restore can no longer be overwritten.** 1.0.3 compared the file with what it had written and then replaced it, so a save between the two steps was still lost. The restore now builds the new content beside the file and swaps it in with one atomic exchange (`mv --exchange`, coreutils 9.5 or newer). The exchange hands back the file it replaced; if that is not the content the restore was built from, a save slipped in, nothing is lost, and the restore is built again from the newer content (up to five rounds). If the exchange is not available, or five saves in a row get in the way, the restore reports that it did not work instead of guessing.
+- **The popup says what really happened.** `add-binding` ends a failed run with `keytip-result: unchanged | restored | not-restored`, and the popup shows a message for each: "bindings.lua is unchanged", "was put back", or "was NOT put back. Remove the lines marked 'added by Keytip'". The fixed text "bindings.lua is unchanged" is gone. If the script says nothing, the popup says only "Check bindings.lua". Swedish texts follow.
+- Tests: a save in the window between reading and swapping is kept; two saves in a row are both kept; no temporary files are left; the three results are reported. All five fail on 1.0.3.
+
 ## 1.0.3
 
 Fixes the Low finding from the review of 1.0.2 (`add-binding`).

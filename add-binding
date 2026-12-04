@@ -8,7 +8,9 @@
 # changed meanwhile). The previous file is kept as
 # ~/.local/state/peter.keytip/bindings.lua.before.
 #
-# Exit: 0 added, 1 refused or rolled back.
+# Exit: 0 added, 1 refused or rolled back. On failure the last line on stdout
+# is   keytip-result: unchanged | restored | not-restored   so the caller can
+# say what is true about bindings.lua.
 
 keys=$1
 name=$2
@@ -16,8 +18,13 @@ command=$3
 file="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/peter.keytip"
 
+# What is true about the file if we stop now. Nothing is written before the
+# backup is made, so until then the file is unchanged.
+result=unchanged
+
 fail() {
   echo "keytip: $1" >&2
+  echo "keytip-result: $result"
   exit 1
 }
 
@@ -81,6 +88,7 @@ mkdir -p "$state" || fail "no state directory"
 backup="$state/bindings.lua.before"
 cp -p "$file" "$backup" || fail "could not back up $file"
 
+result=not-restored # the file is about to change; stays so until a restore works
 printf '\n-- %s (added by Keytip)\n%s\n' "$name" "$line" >>"$file" || fail "could not write $file"
 
 # What the file looks like right after our write. If it still looks like this
@@ -91,28 +99,54 @@ cp -p "$file" "$written" || fail "could not record $file"
 # Put things back. If the file is still exactly what we wrote, the backup goes
 # back. If it changed meanwhile (an editor saved during the reload), the backup
 # would erase that edit, so only our own two lines are taken out of the file as
-# it is now. The new content is written beside the file and moved into place;
-# the result is checked, and the caller says "restored" only if it is true.
+# it is now.
+#
+# The new content is written beside the file and swapped in with one atomic
+# exchange (mv --exchange), which leaves the file it replaced under the
+# temporary name. If that is not the file the new content was built from, a save
+# slipped in between reading and swapping: it is not lost, it is sitting in the
+# temporary file, and the next round builds from it. The result is checked, and
+# the caller says "restored" only if it is true.
 restore() {
-  local target tmpf
+  local target cur expect tmpf made try
   target=$(readlink -f "$file") || return 1
-  tmpf=$(mktemp "$target.keytip.XXXXXX") || return 1
-  cp -p "$target" "$tmpf" || { rm -f "$tmpf"; return 1; }
-  if cmp -s "$target" "$written"; then
-    cat "$backup" >"$tmpf" || { rm -f "$tmpf"; return 1; }
-  else
-    grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$target" >"$tmpf"
-    (($? <= 1)) || { rm -f "$tmpf"; return 1; }
-  fi
-  mv -f "$tmpf" "$target" || { rm -f "$tmpf"; return 1; }
-  ! grep -qxF "$line" "$target" || return 1
-  hyprctl reload >/dev/null 2>&1
-  return 0
+  cur=$(mktemp "$target.keytip.XXXXXX") || return 1  # latest content we know of
+  cp -p "$target" "$cur" || { rm -f "$cur"; return 1; }
+  expect=$cur                                          # what we think is in the file
+  for try in 1 2 3 4 5; do
+    tmpf=$(mktemp "$target.keytip.XXXXXX") || { rm -f "$cur" "$expect"; return 1; }
+    made=$(mktemp "$target.keytip.XXXXXX") || { rm -f "$cur" "$expect" "$tmpf"; return 1; }
+    cp -p "$cur" "$tmpf" || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
+    if cmp -s "$cur" "$written"; then
+      cat "$backup" >"$tmpf"
+    else
+      grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$cur" >"$tmpf"
+      (($? <= 1))
+    fi || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
+    cp -p "$tmpf" "$made" || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
+    mv --exchange "$tmpf" "$target" 2>/dev/null || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
+    # $tmpf now holds what was in the file at the moment of the swap.
+    if cmp -s "$tmpf" "$expect"; then
+      rm -f "$cur" "$expect" "$tmpf" "$made"
+      ! grep -qxF "$line" "$target" || return 1
+      hyprctl reload >/dev/null 2>&1
+      return 0
+    fi
+    # A save slipped in. It is in $tmpf; the file now holds $made. Build again
+    # from $tmpf, and expect to find $made when swapping.
+    [[ $expect == "$cur" ]] && expect= || rm -f "$expect"
+    rm -f "$cur"
+    cur=$tmpf
+    expect=$made
+  done
+  # Five saves in a row: give up and say so. The latest edit is in $cur.
+  return 1
 }
 
 # Roll back, then say what is true: restored, or not.
 undo_and_fail() {
   if restore; then
+    result=restored
     fail "$1; bindings.lua restored"
   fi
   fail "$1; could NOT restore bindings.lua. Remove the lines marked \"added by Keytip\" by hand (backup: $backup)"

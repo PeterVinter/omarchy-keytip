@@ -88,7 +88,7 @@ To find shortcuts it loads `~/.config/hypr/hyprland.lua` in a separate `lua` pro
 ## Requirements
 
 - Omarchy 4.x with the Lua Hyprland config.
-- `lua`, `hyprctl`, `jq` and `bash`, all part of a standard Omarchy install.
+- `lua`, `hyprctl`, `jq`, `bash` and `mv` from coreutils 9.5 or newer (for the atomic restore), all part of a standard Omarchy install.
 
 ## Settings
 

@@ -76,10 +76,28 @@ exit 0
 SH
 chmod +x "$tmp/bin/hyprctl"
 
+# A mv that saves an edit into the target right before the atomic swap: the
+# window between reading the file and replacing it.
+cat >"$tmp/bin/mv" <<'SH'
+#!/bin/bash
+if [[ $1 == --exchange && -e $FAKE/edit-before-swap ]]; then
+  # An editor writes its whole buffer: the first save's line is always there.
+  grep -qF 'Saved in the window' "$3" || printf 'o.bind("SUPER + V", "Saved in the window", {})\n' >>"$3"
+  if [[ -e $FAKE/edit-before-swap-twice && ! -e $FAKE/edited-once ]]; then
+    touch "$FAKE/edited-once"
+  else
+    [[ -e $FAKE/edited-once ]] && printf 'o.bind("SUPER + B", "Saved again", {})\n' >>"$3"
+    rm -f "$FAKE/edit-before-swap"
+  fi
+fi
+exec /usr/bin/mv "$@"
+SH
+chmod +x "$tmp/bin/mv"
+
 original=$'o.bind("SUPER + Y", "Yazi", { launch = "yazi" })\n'
 run_add() { # keys; env FAKE, XDG_* set by caller
   OUT=$(PATH="$tmp/bin:$PATH" FAKE="$tmp/fake" XDG_CONFIG_HOME="$tmp/xdg" XDG_STATE_HOME="$tmp/state" \
-    "$here/add-binding" "$1" "Test app" "testapp" 2>&1 >/dev/null)
+    "$here/add-binding" "$1" "Test app" "testapp" 2>&1)
 }
 reset() { # [file content]
   [[ -n $1 ]] && original=$1
@@ -131,6 +149,23 @@ reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-during-reload"; r
 reset; after_k; touch "$tmp/fake/reload-fails"; chmod a-w "$tmp/xdg/hypr"; run_add "SUPER + SHIFT + K"; rc=$?
 chmod u+w "$tmp/xdg/hypr"
 ((rc == 1)) && grep -q 'could NOT restore' <<<"$OUT" && ! grep -q 'bindings.lua restored' <<<"$OUT"; check "says so when the file could not be put back" $?
+
+# A save in the window between reading the file and swapping it in (the race
+# the 1.0.3 review found) must survive too, however many times it happens.
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" \
+  && grep -q 'bindings.lua restored' <<<"$OUT"; check "a save between reading and replacing the file is kept" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-swap" "$tmp/fake/edit-before-swap-twice"; run_add "SUPER + SHIFT + K"; rc=$?
+grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" && grep -q 'Saved again' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua"; check "two saves in the window are both kept" $?
+
+[[ -z $(ls "$tmp/xdg/hypr" | grep keytip) ]]; check "no temporary files are left beside bindings.lua" $?
+
+# The caller is told what is true about the file.
+reset; after_k; run_add "SUPER + Y"; grep -q '^keytip-result: unchanged$' <<<"$OUT"; check "reports unchanged when refused before writing" $?
+reset; after_k; touch "$tmp/fake/reload-fails"; run_add "SUPER + SHIFT + K"; grep -q '^keytip-result: restored$' <<<"$OUT"; check "reports restored after a roll back" $?
+reset; after_k; touch "$tmp/fake/reload-fails"; chmod a-w "$tmp/xdg/hypr"; run_add "SUPER + SHIFT + K"
+chmod u+w "$tmp/xdg/hypr"; grep -q '^keytip-result: not-restored$' <<<"$OUT"; check "reports not-restored when the file could not be put back" $?
 
 echo
 ((failures == 0)) && echo "all passed" || { echo "$failures failed"; exit 1; }

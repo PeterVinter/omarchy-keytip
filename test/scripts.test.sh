@@ -68,7 +68,7 @@ cat >"$tmp/bin/hyprctl" <<'SH'
 f=$FAKE
 case "$1 $2" in
 "binds -j") [[ -e $f/down ]] && exit 2; cat "$f/binds.json" ;;
-"reload ") touch "$f/reloaded"; [[ -e $f/slow-reload ]] && sleep 1; [[ -e $f/lock-dir-on-reload ]] && chmod a-w "$XDG_CONFIG_HOME/hypr"
+"reload ") touch "$f/reloaded"; [[ -e $f/hang-reload ]] && sleep 30; [[ -e $f/slow-reload ]] && sleep 1; [[ -e $f/lock-dir-on-reload ]] && chmod a-w "$XDG_CONFIG_HOME/hypr"
   [[ -e $f/edit-during-reload ]] && printf 'o.bind("SUPER + W", "Edited meanwhile", {})\n' >>"$XDG_CONFIG_HOME/hypr/bindings.lua" && rm -f "$f/edit-during-reload"
   [[ -e $f/reload-fails ]] && exit 1; [[ -e $f/after.json ]] && cp "$f/after.json" "$f/binds.json"
   if [[ -e $f/derive-binds ]]; then # live binds follow the file, like the real thing
@@ -90,6 +90,21 @@ cat >"$tmp/bin/mv" <<'SH'
 #!/bin/bash
 if [[ $1 == --exchange ]]; then
   phase=append; [[ -e $FAKE/reloaded ]] && phase=restore
+  # Changes that leave the bytes alone: another process changes the mode, the
+  # ACL, or replaces the file by another one with the same bytes.
+  if [[ -e $FAKE/chmod-before-$phase-swap ]]; then chmod 640 "$3"; rm -f "$FAKE/chmod-before-$phase-swap"; fi
+  if [[ -e $FAKE/acl-before-$phase-swap ]]; then setfacl -m u:nobody:r "$3"; rm -f "$FAKE/acl-before-$phase-swap"; fi
+  if [[ -e $FAKE/replace-before-$phase-swap ]]; then cp -p "$3" "$3.other" && /usr/bin/mv "$3.other" "$3"; rm -f "$FAKE/replace-before-$phase-swap"; fi
+  # A busy editor: every swap finds one more save, as many times as the flag file says.
+  if [[ -s $FAKE/edit-many-before-$phase-swap ]]; then
+    n=$(cat "$FAKE/edit-many-before-$phase-swap")
+    # An editor saves its whole buffer, which holds every save it made so far
+    # and knows nothing of what Keytip put in the file.
+    [[ -e $FAKE/buffer ]] || cp "$3" "$FAKE/buffer"
+    printf 'o.bind("SUPER + ALT + %s", "Busy save %s", {})\n' "$n" "$n" >>"$FAKE/buffer"
+    cp "$FAKE/buffer" "$3"
+    if ((n > 1)); then echo $((n - 1)) >"$FAKE/edit-many-before-$phase-swap"; else rm -f "$FAKE/edit-many-before-$phase-swap"; fi
+  fi
   if [[ -e $FAKE/edit-before-$phase-swap ]]; then
     # An editor writes its whole buffer: the first save's line is always there.
     grep -qF 'Saved in the window' "$3" || printf 'o.bind("SUPER + V", "Saved in the window", {})\n' >>"$3"
@@ -107,12 +122,12 @@ chmod +x "$tmp/bin/mv"
 
 original=$'o.bind("SUPER + Y", "Yazi", { launch = "yazi" })\n'
 run_add() { # keys; env FAKE, XDG_* set by caller
-  OUT=$(PATH="$tmp/bin:$PATH" FAKE="$tmp/fake" XDG_CONFIG_HOME="$tmp/xdg" XDG_STATE_HOME="$tmp/state" \
+  OUT=$(PATH="$tmp/bin:$PATH" KEYTIP_HYPRCTL_TIMEOUT="${HT:-10}" FAKE="$tmp/fake" XDG_CONFIG_HOME="$tmp/xdg" XDG_STATE_HOME="$tmp/state" \
     "$here/add-binding" "$1" "Test app" "testapp" 2>&1)
 }
 reset() { # [file content]
   [[ -n $1 ]] && original=$1
-  rm -rf "$tmp/state" "$tmp/fake" && mkdir -p "$tmp/fake" "$tmp/xdg/hypr"
+  rm -rf "$tmp/state" "$tmp/fake" "$tmp/xdg" && mkdir -p "$tmp/fake" "$tmp/xdg/hypr"
   printf '%s' "$original" >"$tmp/xdg/hypr/bindings.lua"
   echo '[{"modmask":64,"key":"Y"}]' >"$tmp/fake/binds.json"
 }
@@ -224,6 +239,60 @@ reset; for i in $(seq 1 12); do mkdir -p "$tmp/state/peter.keytip/change.old$i";
 after_k; run_add "SUPER + SHIFT + K"
 dirs=$(ls -d "$tmp/state/peter.keytip"/change.* | wc -l)
 ((dirs == 10)) && [[ -n $(ls -d "$tmp/state/peter.keytip"/change.old12) && ! -e $tmp/state/peter.keytip/change.old1 ]]; check "only the newest ten recovery directories are kept" $?
+
+# The 1.0.5 review: identical bytes are not an identical file. A change of mode,
+# ACL or inode in the window must survive the change and the roll back.
+mode() { stat -c %a "$tmp/xdg/hypr/bindings.lua"; }
+acl_has_nobody() { getfacl -p "$tmp/xdg/hypr/bindings.lua" 2>/dev/null | grep -q '^user:nobody:r--'; }
+bound_once() { [[ $(grep -c 'o.bind("SUPER + SHIFT + K"' "$tmp/xdg/hypr/bindings.lua") == 1 ]]; }
+
+reset; after_k; touch "$tmp/fake/chmod-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && [[ $(mode) == 640 ]] && bound_once; check "a chmod before the binding is published is kept" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/chmod-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && [[ $(mode) == 640 ]] && unchanged && grep -q '^keytip-result: restored$' <<<"$OUT"; check "a roll back keeps a chmod made before the binding was published" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/chmod-before-restore-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && [[ $(mode) == 640 ]] && unchanged; check "a roll back keeps a chmod made while it runs (same bytes, other mode)" $?
+
+reset; after_k; touch "$tmp/fake/acl-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && acl_has_nobody && bound_once; check "an ACL set before the binding is published is kept" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/acl-before-restore-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && acl_has_nobody && unchanged; check "a roll back keeps an ACL set while it runs" $?
+
+reset; after_k; touch "$tmp/fake/replace-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && bound_once && [[ $(grep -c 'SUPER + Y' "$tmp/xdg/hypr/bindings.lua") == 1 ]]; check "a replacement by a file with the same bytes before publishing is handled" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/replace-before-restore-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged; check "a roll back survives a replacement by a file with the same bytes" $?
+
+# The file keeps its own mode and ACL through a normal change, and a default ACL
+# on the folder does not leak onto it.
+reset; after_k; chmod 600 "$tmp/xdg/hypr/bindings.lua"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && [[ $(mode) == 600 ]]; check "a normal change keeps the file's mode" $?
+
+reset; after_k; setfacl -m u:nobody:r "$tmp/xdg/hypr/bindings.lua"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && acl_has_nobody; check "a normal change keeps the file's ACL" $?
+
+reset; after_k; setfacl -d -m u:nobody:rw "$tmp/xdg/hypr"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && ! getfacl -p "$tmp/xdg/hypr/bindings.lua" 2>/dev/null | grep -q '^user:nobody'; check "a default ACL on the folder does not end up on the file" $?
+
+# Hyprland that stalls must not hold the change for ever.
+reset; after_k; touch "$tmp/fake/hang-reload"; started=$SECONDS; HT=1 run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged && grep -q '^keytip-result: restored$' <<<"$OUT" && ((SECONDS - started < 10)); check "a reload that never answers is cut off and rolled back" $?
+
+# A file that changes on every swap for longer than the change can keep up with:
+# the change is given up, and what is left is the newest content without it.
+reset; after_k; echo 7 >"$tmp/fake/edit-many-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" && ! grep -q 'SUPER + SHIFT + K"' "$tmp/xdg/hypr/bindings.lua" \
+  && [[ $(grep -c 'Busy save' "$tmp/xdg/hypr/bindings.lua") == 7 ]] && grep -q '^keytip-result: unchanged$' <<<"$OUT"; check "a change that cannot keep up gives back the newest content, every save kept" $?
+
+reset; after_k; echo 3 >"$tmp/fake/edit-many-before-append-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 0)) && bound_once && [[ $(grep -c 'Busy save' "$tmp/xdg/hypr/bindings.lua") == 3 ]]; check "a few busy saves in a row still end with the binding added and every save kept" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails"; echo 8 >"$tmp/fake/edit-many-before-restore-swap"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && ! grep -q 'added by Keytip' "$tmp/xdg/hypr/bindings.lua" && [[ $(grep -c 'Busy save' "$tmp/xdg/hypr/bindings.lua") == 8 ]]; check "a roll back through many busy saves still removes only its own lines" $?
 
 # The caller is told what is true about the file.
 reset; after_k; run_add "SUPER + Y"; grep -q '^keytip-result: unchanged$' <<<"$OUT"; check "reports unchanged when refused before writing" $?

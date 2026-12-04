@@ -6,5 +6,8 @@
   "ask.close": "Close",
   "saving": "Adding %1…",
   "saved": "%1 now opens %2",
-  "error": "Could not add the shortcut. bindings.lua is unchanged."
+  "error.unchanged": "Could not add the shortcut. bindings.lua is unchanged.",
+  "error.restored": "Could not add the shortcut. bindings.lua was put back.",
+  "error.notrestored": "Could not add the shortcut, and bindings.lua was NOT put back. Remove the lines marked 'added by Keytip'.",
+  "error.unknown": "Could not add the shortcut. Check bindings.lua."
 }

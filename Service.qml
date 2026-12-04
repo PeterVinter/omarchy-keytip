@@ -189,6 +189,7 @@ Item {
     if (mode !== "ask" || add.running || launch === "") return
     savedKeys = option.caps.join(" ")
     add.command = [here + "/add-binding", Model.bindKeys(option.mods, option.key), appName, launch]
+    addResult = ""
     mode = "saving"
     restartTimeout()
     add.running = true
@@ -202,8 +203,18 @@ Item {
     close()
   }
 
+  // What add-binding says is true about bindings.lua after a failure:
+  // "unchanged" | "restored" | "not-restored" ("" if it said nothing).
+  property string addResult: ""
+
   Process {
     id: add
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var m = /keytip-result: (unchanged|restored|not-restored)/.exec(this.text)
+        root.addResult = m ? m[1] : ""
+      }
+    }
     onExited: function(exitCode) {
       root.mode = exitCode === 0 ? "saved" : "error"
       root.restartTimeout()
@@ -345,7 +356,10 @@ Item {
               : root.mode === "ask" ? strings.t("ask.title").arg(root.appName)
               : root.mode === "saving" ? strings.t("saving").arg(root.savedKeys)
               : root.mode === "saved" ? strings.t("saved").arg(root.savedKeys).arg(root.appName)
-              : strings.t("error")
+              : root.addResult === "unchanged" ? strings.t("error.unchanged")
+              : root.addResult === "restored" ? strings.t("error.restored")
+              : root.addResult === "not-restored" ? strings.t("error.notrestored")
+              : strings.t("error.unknown")
           }
 
           Repeater {

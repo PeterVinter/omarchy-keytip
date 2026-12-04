@@ -41,6 +41,13 @@ fail() {
 command -v lua >/dev/null || fail "lua is needed to quote the binding"
 command -v jq >/dev/null || fail "jq is needed to check the binding"
 command -v flock >/dev/null || fail "flock is needed to serialise changes"
+for tool in stat getfacl getfattr setfacl timeout sync; do
+  command -v "$tool" >/dev/null || fail "$tool is needed to keep the file's access settings"
+done
+
+# Every question to Hyprland has a deadline: a compositor that stalls must not
+# leave bindings.lua changed and this script waiting for ever.
+hypr() { timeout "${KEYTIP_HYPRCTL_TIMEOUT:-10}" hyprctl "$@"; }
 
 # One Keytip change at a time. Nothing else writes the file under this lock
 # (an editor can, and that is what the swap below is built for), but two runs
@@ -70,7 +77,7 @@ done
 # 2 Hyprland did not answer.
 bind_is_live() {
   local live
-  live=$(hyprctl binds -j 2>/dev/null) || return 2
+  live=$(hypr binds -j 2>/dev/null) || return 2
   jq -e --argjson mask "$mask" --arg key "$key" \
     'type == "array" and any(.[]; .modmask == $mask and ((.key | ascii_downcase) == $key))' \
     <<<"$live" >/dev/null 2>&1
@@ -107,41 +114,92 @@ trap 'rm -f "$written"' EXIT
 
 swap_touched=0
 
+# What decides who may read or change a file, as lines that can be compared:
+# mode, owner, group, the access ACL and every extended attribute (that includes
+# an SELinux label and the ACL as the kernel stores it).
+access_meta() { # path
+  stat -c 'mode=%f uid=%u gid=%g' -- "$1" || return 1
+  getfacl -p -c -n -- "$1" 2>/dev/null
+  getfattr -d -m - -h -e hex --absolute-names -- "$1" 2>/dev/null | grep -v '^# file:'
+  return 0
+}
+
+# Which file it is, and what is in it as far as the file system says: device,
+# inode, link count, size and modification time (to the nanosecond), then the
+# access metadata. A chmod, a setfacl, a chown, an in-place write and a
+# replacement by another file with the same bytes all change this.
+file_meta() { # path
+  stat -c 'dev=%d ino=%i nlink=%h size=%s mtime=%.9Y' -- "$1" || return 1
+  access_meta "$1"
+}
+
+# Give $2 exactly the access metadata of $1. cp --preserve=all does it in nearly
+# every case; a default ACL on the folder can leave extra entries on a new file,
+# so those are removed and the ACL and mode set from $1, and the result is
+# checked. False when $2 still differs: the caller must not publish it.
+match_access() { # from to
+  [[ $(access_meta "$1") == "$(access_meta "$2")" ]] && return 0
+  setfacl -b -- "$2" 2>/dev/null
+  getfacl -p -c -- "$1" 2>/dev/null | setfacl --set-file=- -- "$2" 2>/dev/null
+  chmod "$(stat -c %a -- "$1")" -- "$2" 2>/dev/null
+  [[ $(access_meta "$1") == "$(access_meta "$2")" ]]
+}
+
 # swap_in <builder> <base-out> <made-out>
 #
 # Changes bindings.lua without ever replacing a file we have not seen.
 #
 # The builder is called as   builder <current> <new> <base>   where <current> is
 # a copy of the latest content we know of and <new> and <base> start as copies
-# of it. It edits <new> and returns 0, or 3 for "nothing to do" (no change
-# wanted), or anything else for failure. <base> is what <new> was built from; a
-# builder changes it only to take out the leftovers of one of our own earlier
-# rounds (a stale build can be part of the newest content). The new content is then swapped in with one atomic exchange
+# of it (with its access metadata). It edits the content of <new> and returns 0,
+# or 3 for "nothing to do" (no change wanted), or anything else for failure.
+# <base> is what <new> was built from; a builder changes it only to take out the
+# leftovers of one of our own earlier rounds (a stale build can be part of the
+# newest content).
+#
+# The new file is checked to carry the same mode, owner, group, ACL and extended
+# attributes as the file it replaces, then swapped in with one atomic exchange
 # (mv --exchange, coreutils 9.5 or newer), which hands back the file it
-# replaced. If that is not exactly the content we built from, a save slipped in
-# between: nothing is lost, it is in the file we got back, and the change is
-# built again from it (up to five rounds). Nothing is ever read back from the
-# live file to decide what we published: <made-out> is the very file that was
-# swapped in, and <base-out> the very file it was built from.
+# replaced. That file must be exactly the one we expected: the same bytes AND the
+# same identity and access metadata (inode, link count, size, modification time,
+# mode, owner, ACL, attributes). If it is not, a save or an access change
+# slipped in between: nothing is lost, it is in the file we got back, and the
+# change is built again from it, metadata included (up to five rounds). Nothing
+# is ever read back from the live file to decide what we published: <made-out>
+# is the very file that was swapped in, and <base-out> the very file it was
+# built from.
 #
 # Returns 0 done, 3 builder asked for no change (the file holds only content we
 # have seen, without our change), 1 failed (see $swap_touched, and the newest
 # content that could not be placed is kept in $op/latest-edit.lua).
 swap_in() {
   local build=$1 base_out=$2 made_out=$3
-  local target cur expect tmpf made basef try rc refused=0
+  local target cur expect tmpf made basef try rc refused=0 m1 m2 expect_meta made_meta
   target=$(readlink -f "$file") || return 1
   cur=$(mktemp "$target.keytip.XXXXXX") || return 1
   expect=$(mktemp "$target.keytip.XXXXXX") || { rm -f "$cur"; return 1; }
   tmpf= made= basef=
   clean() { rm -f "$cur" "$expect" "$tmpf" "$made" "$basef"; }
-  cp -p "$target" "$cur" && cp -p "$cur" "$expect" || { clean; return 1; }
+
+  # Read the file and what the file system says about it, twice around the
+  # copy: if anything changed in between, read again.
+  expect_meta=
+  for try in 1 2 3 4 5; do
+    m1=$(file_meta "$target") || { clean; return 1; }
+    cp --preserve=all -- "$target" "$cur" || { clean; return 1; }
+    m2=$(file_meta "$target") || { clean; return 1; }
+    if [[ $m1 == "$m2" ]]; then expect_meta=$m1; break; fi
+  done
+  [[ -n $expect_meta ]] || { clean; return 1; }
+  cp -p -- "$cur" "$expect" || { clean; return 1; }
+  match_access "$target" "$cur" || { clean; return 1; }
 
   for try in 1 2 3 4 5; do
     tmpf=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
     made=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
     basef=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
-    cp -p "$cur" "$tmpf" && cp -p "$cur" "$basef" || { clean; return 1; }
+    cp --preserve=all -- "$cur" "$tmpf" && cp --preserve=all -- "$cur" "$basef" || { clean; return 1; }
+    match_access "$cur" "$tmpf" && match_access "$cur" "$basef" || { clean; return 1; }
     "$build" "$cur" "$tmpf" "$basef"
     rc=$?
     if ((rc == 3)); then
@@ -149,34 +207,40 @@ swap_in() {
       # done; later it holds a stale build of ours that has to be swapped out.
       if ((try == 1)); then clean; return 3; fi
       refused=1
-      cp -p "$basef" "$tmpf" || { clean; return 1; }
+      cat -- "$basef" >"$tmpf" || { clean; return 1; }
     elif ((rc != 0)); then
       clean
       return 1
     fi
-    cp -p "$tmpf" "$made" || { clean; return 1; }
+    # The content is on disk before the file takes the old one's place.
+    sync -- "$tmpf" 2>/dev/null || { clean; return 1; }
+    cp -p -- "$tmpf" "$made" || { clean; return 1; }
+    made_meta=$(file_meta "$tmpf") || { clean; return 1; }
     if ! mv --exchange "$tmpf" "$target" 2>/dev/null; then
       ((try > 1)) && cp -p "$cur" "$op/latest-edit.lua"
       clean
       return 1
     fi
     swap_touched=1
-    # $tmpf now holds what was in the file at the moment of the swap.
-    if cmp -s "$tmpf" "$expect"; then
+    # $tmpf now holds what was in the file at the moment of the swap. Accept it
+    # only if it is exactly what we expected there, bytes and file alike.
+    if cmp -s "$tmpf" "$expect" && [[ $(file_meta "$tmpf") == "$expect_meta" ]]; then
       [[ -n $base_out ]] && cp -p "$basef" "$base_out"
       [[ -n $made_out ]] && cp -p "$made" "$made_out"
       clean
       ((refused)) && return 3
       return 0
     fi
-    # A save slipped in. It is in $tmpf; the file now holds $made. Build again
-    # from $tmpf, and expect to find $made when swapping.
+    # A save or an access change slipped in. It is in $tmpf; the file now holds
+    # $made. Build again from $tmpf (content and metadata), and expect to find
+    # $made, the very file we put there, when swapping.
     rm -f "$cur" "$expect" "$basef"
     cur=$tmpf
     expect=$made
+    expect_meta=$made_meta
     tmpf= made= basef=
   done
-  # Five saves in a row: give up and say so. The latest edit is in $cur.
+  # Five changes in a row: give up and say so. The latest edit is in $cur.
   cp -p "$cur" "$op/latest-edit.lua"
   clean
   return 1
@@ -189,7 +253,7 @@ build_append() { # current new base
   grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$1" >"$3"
   (($? <= 1)) || return 1
   if grep -qiF "\"$keys\"" "$3"; then return 3; fi
-  cp -p "$3" "$2" || return 1
+  cat -- "$3" >"$2" || return 1
   printf '\n-- %s (added by Keytip)\n%s\n' "$name" "$line" >>"$2" || return 1
 }
 
@@ -222,7 +286,7 @@ result=not-restored
 restore() {
   swap_in build_restore "" "" || return 1
   ! grep -qxF "$line" "$(readlink -f "$file")" || return 1
-  hyprctl reload >/dev/null 2>&1
+  hypr reload >/dev/null 2>&1
   return 0
 }
 
@@ -238,11 +302,11 @@ undo_and_fail() {
 # Success needs three things: the reload ran, Hyprland reports no config
 # error (and answered the question), and the new bind is live. Anything else,
 # including Hyprland not answering, puts the file back.
-if ! hyprctl reload >/dev/null 2>&1; then
+if ! hypr reload >/dev/null 2>&1; then
   undo_and_fail "Hyprland did not answer the reload"
 fi
 
-if ! errors=$(hyprctl configerrors 2>/dev/null); then
+if ! errors=$(hypr configerrors 2>/dev/null); then
   undo_and_fail "could not read Hyprland's config errors"
 fi
 if [[ -n ${errors//[[:space:]]/} ]]; then

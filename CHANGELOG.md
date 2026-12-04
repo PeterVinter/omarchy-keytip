@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.6
+
+Fixes the Medium finding from the review of 1.0.5 (`add-binding`): identical bytes are not an identical file.
+
+- **The displaced file is validated as a file, not just as bytes.** 1.0.5 accepted the file the exchange handed back if its bytes matched the copy Keytip had read, so a `chmod`, a `setfacl` or a replacement by another file with the same bytes in the window could be silently reverted. Now the file Keytip reads is described before and after the copy (device, inode, link count, size, modification time to the nanosecond, mode, owner, group, ACL and every extended attribute, which includes an SELinux label), and the file handed back must match that description exactly. If it does not, the change is built again from the displaced file, content and metadata, up to five rounds, and nothing is lost.
+- **The new file carries the old file's access settings.** It is made with `cp --preserve=all` and checked to have the same mode, owner, group, ACL and attributes; a default ACL on the folder that would leak onto a new file is removed, and if the settings still differ nothing is published. The same holds for the roll back, which now keeps a mode or ACL change made after the binding was published (1.0.5 put the old settings back together with the old bytes). The content is flushed (`sync`) before it takes the old file's place.
+- **Hyprland has a deadline.** `hyprctl binds`, `reload` and `configerrors` run under a 10 second timeout, so a compositor that stalls cannot leave `bindings.lua` changed with the script waiting for ever; a timeout is a failure and rolls back. (The review of Plugin Guard found the same class there: nothing that talks to an outside process may wait without a limit.)
+- Needs `getfacl`, `setfacl` and `getfattr` (the `acl` and `attr` packages, installed with coreutils) and `stat`, `timeout` and `sync` from coreutils; the script says which one is missing.
+- Tests (12 new): a chmod, an ACL and a same-bytes replacement in the window before publishing and while rolling back, the file keeps its own mode and ACL through a normal change, a default ACL on the folder does not leak, and a reload that never answers is cut off and rolled back. The test helper now starts every case from a clean folder (it used to leak a file's mode and ACL into the next case). Seven of the new tests fail on 1.0.5; the others pass on both because they guard behavior 1.0.5 already had.
+
 ## 1.0.5
 
 Fixes the Medium finding from the review of 1.0.4 (`add-binding`).

@@ -5,8 +5,13 @@
 # Appends   o.bind("<keys>", "<name>", { launch = "<command>" })   to
 # ~/.config/hypr/bindings.lua, reloads Hyprland, and puts the file back if
 # the reload reports a config error (taking out only its own lines if the file
-# changed meanwhile). The previous file is kept as
-# ~/.local/state/peter.keytip/bindings.lua.before.
+# changed meanwhile).
+#
+# Every run keeps its own recovery files in
+# ~/.local/state/peter.keytip/change.XXXXXX/ (the last ten runs are kept):
+#   bindings.lua.before   the exact file this run built its change from
+#   bindings.lua.written  the exact file this run published
+# Runs are also serialised with a lock, so two runs never share a file.
 #
 # Exit: 0 added, 1 refused or rolled back. On failure the last line on stdout
 # is   keytip-result: unchanged | restored | not-restored   so the caller can
@@ -19,7 +24,7 @@ file="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/peter.keytip"
 
 # What is true about the file if we stop now. Nothing is written before the
-# backup is made, so until then the file is unchanged.
+# first swap, so until then the file is unchanged.
 result=unchanged
 
 fail() {
@@ -34,13 +39,20 @@ fail() {
 [[ -n $command && ${#command} -le 400 && $command != *[[:cntrl:]]* ]] || fail "refusing command"
 [[ -f $file ]] || fail "missing $file"
 command -v lua >/dev/null || fail "lua is needed to quote the binding"
+command -v jq >/dev/null || fail "jq is needed to check the binding"
+command -v flock >/dev/null || fail "flock is needed to serialise changes"
+
+# One Keytip change at a time. Nothing else writes the file under this lock
+# (an editor can, and that is what the swap below is built for), but two runs
+# of this script must never share a backup or race each other's reload.
+mkdir -p "$state" || fail "no state directory"
+exec 9>"$state/lock" || fail "no lock file"
+flock -w 30 9 || fail "another Keytip change is still running"
 
 # The key must still be free. Hyprland's own list of live binds is the
 # authority: it holds every bind however the config made it, so a scan that
 # missed one cannot let a second action onto the same key. The file is checked
 # too, for a bind that is written but not loaded.
-command -v jq >/dev/null || fail "jq is needed to check the binding"
-
 mask=0
 key=
 IFS='+' read -ra parts <<<"${keys// /}"
@@ -84,63 +96,134 @@ fi
 line=$(lua -E - "$keys" "$name" "$command" <<<'io.write(string.format("o.bind(%q, %q, { launch = %q })", arg[1], arg[2], arg[3]))') || fail "could not quote the binding"
 [[ $line == o.bind\(* ]] || fail "could not quote the binding"
 
-mkdir -p "$state" || fail "no state directory"
-backup="$state/bindings.lua.before"
-cp -p "$file" "$backup" || fail "could not back up $file"
+# This run's own recovery directory. Older ones are pruned, newest ten kept.
+while IFS= read -r old; do
+  rm -rf -- "$old"
+done < <(find "$state" -maxdepth 1 -type d -name 'change.*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +10 | cut -d' ' -f2-)
+op=$(mktemp -d "$state/change.XXXXXX") || fail "no recovery directory"
+backup="$op/bindings.lua.before"
+written="$op/bindings.lua.written"
+trap 'rm -f "$written"' EXIT
 
-result=not-restored # the file is about to change; stays so until a restore works
-printf '\n-- %s (added by Keytip)\n%s\n' "$name" "$line" >>"$file" || fail "could not write $file"
+swap_touched=0
 
-# What the file looks like right after our write. If it still looks like this
-# when something fails, nobody has touched it since and the backup is exact.
-written="$state/bindings.lua.written"
-cp -p "$file" "$written" || fail "could not record $file"
-
-# Put things back. If the file is still exactly what we wrote, the backup goes
-# back. If it changed meanwhile (an editor saved during the reload), the backup
-# would erase that edit, so only our own two lines are taken out of the file as
-# it is now.
+# swap_in <builder> <base-out> <made-out>
 #
-# The new content is written beside the file and swapped in with one atomic
-# exchange (mv --exchange), which leaves the file it replaced under the
-# temporary name. If that is not the file the new content was built from, a save
-# slipped in between reading and swapping: it is not lost, it is sitting in the
-# temporary file, and the next round builds from it. The result is checked, and
-# the caller says "restored" only if it is true.
-restore() {
-  local target cur expect tmpf made try
+# Changes bindings.lua without ever replacing a file we have not seen.
+#
+# The builder is called as   builder <current> <new> <base>   where <current> is
+# a copy of the latest content we know of and <new> and <base> start as copies
+# of it. It edits <new> and returns 0, or 3 for "nothing to do" (no change
+# wanted), or anything else for failure. <base> is what <new> was built from; a
+# builder changes it only to take out the leftovers of one of our own earlier
+# rounds (a stale build can be part of the newest content). The new content is then swapped in with one atomic exchange
+# (mv --exchange, coreutils 9.5 or newer), which hands back the file it
+# replaced. If that is not exactly the content we built from, a save slipped in
+# between: nothing is lost, it is in the file we got back, and the change is
+# built again from it (up to five rounds). Nothing is ever read back from the
+# live file to decide what we published: <made-out> is the very file that was
+# swapped in, and <base-out> the very file it was built from.
+#
+# Returns 0 done, 3 builder asked for no change (the file holds only content we
+# have seen, without our change), 1 failed (see $swap_touched, and the newest
+# content that could not be placed is kept in $op/latest-edit.lua).
+swap_in() {
+  local build=$1 base_out=$2 made_out=$3
+  local target cur expect tmpf made basef try rc refused=0
   target=$(readlink -f "$file") || return 1
-  cur=$(mktemp "$target.keytip.XXXXXX") || return 1  # latest content we know of
-  cp -p "$target" "$cur" || { rm -f "$cur"; return 1; }
-  expect=$cur                                          # what we think is in the file
+  cur=$(mktemp "$target.keytip.XXXXXX") || return 1
+  expect=$(mktemp "$target.keytip.XXXXXX") || { rm -f "$cur"; return 1; }
+  tmpf= made= basef=
+  clean() { rm -f "$cur" "$expect" "$tmpf" "$made" "$basef"; }
+  cp -p "$target" "$cur" && cp -p "$cur" "$expect" || { clean; return 1; }
+
   for try in 1 2 3 4 5; do
-    tmpf=$(mktemp "$target.keytip.XXXXXX") || { rm -f "$cur" "$expect"; return 1; }
-    made=$(mktemp "$target.keytip.XXXXXX") || { rm -f "$cur" "$expect" "$tmpf"; return 1; }
-    cp -p "$cur" "$tmpf" || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
-    if cmp -s "$cur" "$written"; then
-      cat "$backup" >"$tmpf"
-    else
-      grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$cur" >"$tmpf"
-      (($? <= 1))
-    fi || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
-    cp -p "$tmpf" "$made" || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
-    mv --exchange "$tmpf" "$target" 2>/dev/null || { rm -f "$cur" "$expect" "$tmpf" "$made"; return 1; }
+    tmpf=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
+    made=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
+    basef=$(mktemp "$target.keytip.XXXXXX") || { clean; return 1; }
+    cp -p "$cur" "$tmpf" && cp -p "$cur" "$basef" || { clean; return 1; }
+    "$build" "$cur" "$tmpf" "$basef"
+    rc=$?
+    if ((rc == 3)); then
+      # Nothing to add. In the first round the file is untouched and we are
+      # done; later it holds a stale build of ours that has to be swapped out.
+      if ((try == 1)); then clean; return 3; fi
+      refused=1
+      cp -p "$basef" "$tmpf" || { clean; return 1; }
+    elif ((rc != 0)); then
+      clean
+      return 1
+    fi
+    cp -p "$tmpf" "$made" || { clean; return 1; }
+    if ! mv --exchange "$tmpf" "$target" 2>/dev/null; then
+      ((try > 1)) && cp -p "$cur" "$op/latest-edit.lua"
+      clean
+      return 1
+    fi
+    swap_touched=1
     # $tmpf now holds what was in the file at the moment of the swap.
     if cmp -s "$tmpf" "$expect"; then
-      rm -f "$cur" "$expect" "$tmpf" "$made"
-      ! grep -qxF "$line" "$target" || return 1
-      hyprctl reload >/dev/null 2>&1
+      [[ -n $base_out ]] && cp -p "$basef" "$base_out"
+      [[ -n $made_out ]] && cp -p "$made" "$made_out"
+      clean
+      ((refused)) && return 3
       return 0
     fi
     # A save slipped in. It is in $tmpf; the file now holds $made. Build again
     # from $tmpf, and expect to find $made when swapping.
-    [[ $expect == "$cur" ]] && expect= || rm -f "$expect"
-    rm -f "$cur"
+    rm -f "$cur" "$expect" "$basef"
     cur=$tmpf
     expect=$made
+    tmpf= made= basef=
   done
   # Five saves in a row: give up and say so. The latest edit is in $cur.
+  cp -p "$cur" "$op/latest-edit.lua"
+  clean
   return 1
+}
+
+# The change: our two lines at the end, unless the key turned up meanwhile.
+# The newest content can already hold our two lines from a stale round; they are
+# taken out first, so the key check only sees what somebody else wrote.
+build_append() { # current new base
+  grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$1" >"$3"
+  (($? <= 1)) || return 1
+  if grep -qiF "\"$keys\"" "$3"; then return 3; fi
+  cp -p "$3" "$2" || return 1
+  printf '\n-- %s (added by Keytip)\n%s\n' "$name" "$line" >>"$2" || return 1
+}
+
+# Put things back. If the file is still exactly what we published, the backup
+# goes back. If it changed meanwhile (an editor saved during the reload), the
+# backup would erase that edit, so only our own two lines are taken out of the
+# file as it is now.
+build_restore() { # current new
+  if cmp -s "$1" "$written"; then
+    cat "$backup" >"$2"
+  else
+    grep -vxF -e "-- $name (added by Keytip)" -e "$line" "$1" >"$2"
+    (($? <= 1))
+  fi
+}
+
+# The file is about to change; the result stays not-restored until a restore
+# works, unless the very first exchange never happened.
+swap_in build_append "$backup" "$written"
+case $? in
+0) ;;
+3) fail "$keys is already bound in $file" ;;
+*)
+  ((swap_touched)) && result=not-restored
+  fail "could not write $file (recovery files: $op)"
+  ;;
+esac
+result=not-restored
+
+restore() {
+  swap_in build_restore "" "" || return 1
+  ! grep -qxF "$line" "$(readlink -f "$file")" || return 1
+  hyprctl reload >/dev/null 2>&1
+  return 0
 }
 
 # Roll back, then say what is true: restored, or not.

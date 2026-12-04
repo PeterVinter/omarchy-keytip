@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.5
+
+Fixes the Medium finding from the review of 1.0.4 (`add-binding`).
+
+- **The helper keeps the exact revision it published.** 1.0.4 appended to `bindings.lua` and then read the live file back to decide what it owned, so a save between the append and that read could be recorded as Keytip's own output, and a later reload failure could put the older backup over that save. `add-binding` now builds the new file beside `bindings.lua` (the content it read plus the binding) and publishes it with the same atomic exchange the restore uses. The exchange hands back the file it replaced; if that is not the content the change was built from, a save slipped in, nothing is lost, and the change is built again from the newer content (up to five rounds). What it published and what it built from are the very files that were swapped, never a copy read back from the live file, so a roll back can tell your save from its own output.
+- **Operation-specific recovery files.** Every run keeps its backup in its own folder, `~/.local/state/peter.keytip/change.XXXXXX/bindings.lua.before` (the newest ten are kept), instead of one shared `bindings.lua.before` and `bindings.lua.written`. Runs also take a lock (`flock`, part of util-linux), so two runs can never replace each other's backup or race each other's reload. If a change cannot be placed, the newest content that was not placed is kept as `latest-edit.lua` in that folder and the message names the folder.
+- **A save that binds the same key is not overwritten.** If a save during the change already binds the key, the binding is refused, the save is kept, and the result is `unchanged`.
+- Tests: a save before the binding is published is kept next to it, and a later roll back keeps it and removes only the binding; two saves in a row are both kept; the backup is exactly the file the change was built from; two runs at once get separate folders and the second one's backup already holds the first one's binding; only the newest ten folders are kept. Eight of the new tests fail on 1.0.4.
+
 ## 1.0.4
 
 Fixes the Low finding from the review of 1.0.3 (`add-binding`, `Service.qml`, `i18n/en.json`).

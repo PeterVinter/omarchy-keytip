@@ -65,21 +65,21 @@ omarchy plugin remove peter.keytip
 That deletes the plugin folder in `~/.config/omarchy/plugins/`. Two things are left for you to decide on:
 
 - Shortcuts you added stay in `~/.config/hypr/bindings.lua`. Each one sits under a comment ending in `(added by Keytip)`; delete those lines to remove them.
-- `~/.local/state/peter.keytip/` holds the list of apps you chose not to be asked about and the last backup of `bindings.lua`. Delete the folder to clear both.
+- `~/.local/state/peter.keytip/` holds the list of apps you chose not to be asked about and one folder per change (`change.XXXXXX/`, the newest ten are kept) with the backup of `bindings.lua` that change was built from. Delete the folder to clear both.
 
 ## What it changes on your system
 
 Keytip writes to your configuration only when you click a suggested combination. It then:
 
-1. copies `~/.config/hypr/bindings.lua` to `~/.local/state/peter.keytip/bindings.lua.before`;
-2. appends one binding to the end of `bindings.lua`:
+1. takes a lock, so two changes never run at once, and reads `~/.config/hypr/bindings.lua`;
+2. builds the new file beside it (the same content plus one binding at the end) and keeps the content it started from as `~/.local/state/peter.keytip/change.XXXXXX/bindings.lua.before`. The binding looks like this:
 
    ```lua
    -- Media Player (added by Keytip)
    o.bind("SUPER + SHIFT + D", "Media Player", { launch = "mpv --player-operation-mode=pseudo-gui --" })
    ```
 
-3. runs `hyprctl reload`, and restores the backup if the reload fails, Hyprland reports a config error or does not answer, or the new binding does not become active. Before step 1 it checks `hyprctl binds` and refuses a key that is already bound.
+3. swaps the new file in with one atomic exchange. If you saved the file in the meantime, nothing is lost: the change is built again from your newer content. Then it runs `hyprctl reload`, and restores the backup (or, if you saved after the change, takes out only its own two lines) if the reload fails, Hyprland reports a config error or does not answer, or the new binding does not become active. Before step 2 it checks `hyprctl binds` and refuses a key that is already bound.
 
 Nothing else is written outside `~/.local/state/peter.keytip/`. Keytip uses no network and needs no root.
 
@@ -88,7 +88,7 @@ To find shortcuts it loads `~/.config/hypr/hyprland.lua` in a separate `lua` pro
 ## Requirements
 
 - Omarchy 4.x with the Lua Hyprland config.
-- `lua`, `hyprctl`, `jq`, `bash` and `mv` from coreutils 9.5 or newer (for the atomic restore), all part of a standard Omarchy install.
+- `lua`, `hyprctl`, `jq`, `flock`, `bash` and `mv` from coreutils 9.5 or newer (for the atomic swap), all part of a standard Omarchy install.
 
 ## Settings
 

@@ -90,6 +90,10 @@ cat >"$tmp/bin/mv" <<'SH'
 #!/bin/bash
 if [[ $1 == --exchange ]]; then
   phase=append; [[ -e $FAKE/reloaded ]] && phase=restore
+  # A swap that fails after an earlier one slipped a save into the file: the
+  # displaced file is then the only copy of that save.
+  if [[ -e $FAKE/fail-swap-after-save && -e $FAKE/edited-once-seen ]]; then exit 1; fi
+  [[ -e $FAKE/fail-swap-after-save && -e $FAKE/edit-before-$phase-swap ]] && touch "$FAKE/edited-once-seen"
   # Changes that leave the bytes alone: another process changes the mode, the
   # ACL, or replaces the file by another one with the same bytes.
   if [[ -e $FAKE/chmod-before-$phase-swap ]]; then chmod 640 "$3"; rm -f "$FAKE/chmod-before-$phase-swap"; fi
@@ -299,6 +303,44 @@ reset; after_k; run_add "SUPER + Y"; grep -q '^keytip-result: unchanged$' <<<"$O
 reset; after_k; touch "$tmp/fake/reload-fails"; run_add "SUPER + SHIFT + K"; grep -q '^keytip-result: restored$' <<<"$OUT"; check "reports restored after a roll back" $?
 reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/lock-dir-on-reload"; run_add "SUPER + SHIFT + K"
 chmod u+w "$tmp/xdg/hypr"; grep -q '^keytip-result: not-restored$' <<<"$OUT"; check "reports not-restored when the file could not be put back" $?
+
+# The 1.0.6 review: when an exchange hands back a save, that file is the only
+# copy of it. No later failure may delete it while the stale build stays live.
+reset; after_k; touch "$tmp/fake/edit-before-append-swap" "$tmp/fake/fail-swap-after-save"; run_add "SUPER + SHIFT + K"; rc=$?
+b=$(ls -d "$tmp/state/peter.keytip"/change.* | head -1)
+((rc == 1)) && grep -q 'Saved in the window' "$b/latest-edit.lua" && grep -q '^keytip-result: not-restored$' <<<"$OUT" && grep -q 'latest-edit.lua' <<<"$OUT"; check "a save displaced by the exchange is kept when the next exchange fails" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/edit-before-restore-swap" "$tmp/fake/fail-swap-after-save"; run_add "SUPER + SHIFT + K"; rc=$?
+b=$(ls -d "$tmp/state/peter.keytip"/change.* | head -1)
+((rc == 1)) && grep -q 'Saved in the window' "$b/latest-edit.lua"; check "the same in the roll back: the displaced save is kept when the next exchange fails" $?
+
+# A failing sync, mktemp or cp after the displacement must not lose it either.
+for tool in cp mktemp sync; do
+  reset; after_k; touch "$tmp/fake/edit-before-append-swap"
+  real=$(command -v $tool)
+  cat >"$tmp/bin/$tool" <<SH
+#!/bin/bash
+# fails once the first exchange has run and its displaced file is in place
+if [[ -e \$FAKE/edit-before-append-swap-done ]] && [[ ! -e \$FAKE/tool-failed ]] && [[ \$* != *latest-edit* ]]; then touch "\$FAKE/tool-failed"; exit 1; fi
+exec $real "\$@"
+SH
+  chmod +x "$tmp/bin/$tool"
+  # mark the displacement moment: the fake mv leaves this file after the first exchange
+  mv "$tmp/bin/mv" "$tmp/bin/mv.save"
+  cat >"$tmp/bin/mv" <<'SH'
+#!/bin/bash
+if [[ $1 == --exchange && -e $FAKE/edit-before-append-swap ]]; then
+  printf 'o.bind("SUPER + V", "Saved in the window", {})\n' >>"$3"; rm -f "$FAKE/edit-before-append-swap"; touch "$FAKE/edit-before-append-swap-done"
+fi
+exec /usr/bin/mv "$@"
+SH
+  chmod +x "$tmp/bin/mv"
+  run_add "SUPER + SHIFT + K"; rc=$?
+  b=$(ls -d "$tmp/state/peter.keytip"/change.* 2>/dev/null | head -1)
+  # either the run still succeeded around the failure, or the save is recoverable; it is never gone
+  { grep -q 'Saved in the window' "$tmp/xdg/hypr/bindings.lua" || grep -q 'Saved in the window' "$b/latest-edit.lua" 2>/dev/null; }; check "a failing $tool after the displacement never loses the save" $?
+  mv "$tmp/bin/mv.save" "$tmp/bin/mv"; rm -f "$tmp/bin/$tool"
+done
 
 echo
 ((failures == 0)) && echo "all passed" || { echo "$failures failed"; exit 1; }

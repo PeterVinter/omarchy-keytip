@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.8
+
+Fixes the two Medium findings from the review of 1.0.7 (`add-binding`), each as a class.
+
+- **Class: a recovery copy is durable only when its directory entries are.** `fsync` on a file flushes the file, not the directory entry that names it. Every recovery copy (the displaced save in `latest-edit.lua`, `bindings.lua.before`, `bindings.lua.written`) is now flushed together with its recovery directory, the state directory and every directory above it that the run created (`mkdir -p` can create several levels), up to the first one that already existed. The exchange itself is flushed in the directory of `bindings.lua`. A flush that fails is a failure: nothing is deleted on the strength of a copy that is not on disk, and the displaced save stays where it is.
+- **Class: "restored" is true of Hyprland too.** After the file is put back, Keytip reloads Hyprland (three tries, each under the 10 second deadline) and asks `hyprctl binds -j` until the new shortcut is gone. Only that is reported as `restored`. If the reload fails or times out, the shortcut is still live, or Hyprland answers with anything that is not a list of binds, the result is the new `restored-unconfirmed`: the popup says the file was put back but Hyprland did not confirm it, and that the shortcut may stay active until `hyprctl reload`. An answer that is not a list is never read as "not bound".
+- Tests (10 new): the new result in four situations (reload fails, reload hangs, shortcut still live, rejected binding whose rollback reload also fails), garbage from `hyprctl binds`, the flush of the displaced save with its directories and of the recovery directory, several new directory levels, and a failing flush that keeps the save. Seven of them fail on 1.0.7; the rest protect behavior that was already there. In the test double `reload-fails` and `hang-reload` now apply to the first reload only (the one that publishes), so the existing roll back tests still test a roll back whose reload works; `*-always` variants cover the new cases. Run against the new script, six of the old 1.0.7 tests fail, all because they expect `restored` when the roll back's own reload also fails; their scenarios are kept in the new suite.
+- New text `error.restoredunconfirmed` (English and Swedish). No new capabilities, no new commands, no new network or process use.
+
 ## 1.0.7
 
 Fixes the Medium finding from the review of 1.0.6 (`add-binding`): a displaced file is the only copy of a save.

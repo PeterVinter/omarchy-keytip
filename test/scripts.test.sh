@@ -68,9 +68,19 @@ cat >"$tmp/bin/hyprctl" <<'SH'
 f=$FAKE
 case "$1 $2" in
 "binds -j") [[ -e $f/down ]] && exit 2; cat "$f/binds.json" ;;
-"reload ") touch "$f/reloaded"; [[ -e $f/hang-reload ]] && sleep 30; [[ -e $f/slow-reload ]] && sleep 1; [[ -e $f/lock-dir-on-reload ]] && chmod a-w "$XDG_CONFIG_HOME/hypr"
+"reload ") n=$(cat "$f/reload-count" 2>/dev/null || echo 0); echo $((n + 1)) >"$f/reload-count"
+  # hang-reload / reload-fails act on the first reload only (the one that
+  # publishes the binding); the *-always flags act on every reload.
+  touch "$f/reloaded"; [[ -e $f/hang-reload-always || ( -e $f/hang-reload && $n == 0 ) ]] && sleep 30; [[ -e $f/slow-reload ]] && sleep 1; [[ -e $f/lock-dir-on-reload ]] && chmod a-w "$XDG_CONFIG_HOME/hypr"
   [[ -e $f/edit-during-reload ]] && printf 'o.bind("SUPER + W", "Edited meanwhile", {})\n' >>"$XDG_CONFIG_HOME/hypr/bindings.lua" && rm -f "$f/edit-during-reload"
-  [[ -e $f/reload-fails ]] && exit 1; [[ -e $f/after.json ]] && cp "$f/after.json" "$f/binds.json"
+  [[ -e $f/reload-fails-always || ( -e $f/reload-fails && $n == 0 ) ]] && exit 1
+  if [[ -e $f/after.json ]]; then # live binds follow the file: the new bind is live only while its lines are in it
+    [[ -e $f/before.json ]] || cp "$f/binds.json" "$f/before.json"
+    if grep -q 'added by Keytip' "$XDG_CONFIG_HOME/hypr/bindings.lua"; then cp "$f/after.json" "$f/binds.json"
+    elif [[ -e $f/stay-live ]]; then cp "$f/after.json" "$f/binds.json"
+    else cp "$f/before.json" "$f/binds.json"; fi
+  fi
+  [[ -e $f/garbage-binds && $n -ge 1 ]] && echo '{"error":"x"}' >"$f/binds.json"
   if [[ -e $f/derive-binds ]]; then # live binds follow the file, like the real thing
     grep -o 'SUPER + SHIFT + [A-Z]"' "$XDG_CONFIG_HOME/hypr/bindings.lua" | sed 's/.*+ \(.\)"/\1/' \
       | jq -R '{modmask: 65, key: .}' | jq -s '. + [{modmask: 64, key: "Y"}]' >"$f/binds.json"
@@ -126,7 +136,7 @@ chmod +x "$tmp/bin/mv"
 
 original=$'o.bind("SUPER + Y", "Yazi", { launch = "yazi" })\n'
 run_add() { # keys; env FAKE, XDG_* set by caller
-  OUT=$(PATH="$tmp/bin:$PATH" KEYTIP_HYPRCTL_TIMEOUT="${HT:-10}" FAKE="$tmp/fake" XDG_CONFIG_HOME="$tmp/xdg" XDG_STATE_HOME="$tmp/state" \
+  OUT=$(PATH="$tmp/bin:$PATH" KEYTIP_HYPRCTL_TIMEOUT="${HT:-10}" FAKE="$tmp/fake" XDG_CONFIG_HOME="$tmp/xdg" XDG_STATE_HOME="${SH:-$tmp/state}" \
     "$here/add-binding" "$1" "Test app" "testapp" 2>&1)
 }
 reset() { # [file content]
@@ -303,6 +313,82 @@ reset; after_k; run_add "SUPER + Y"; grep -q '^keytip-result: unchanged$' <<<"$O
 reset; after_k; touch "$tmp/fake/reload-fails"; run_add "SUPER + SHIFT + K"; grep -q '^keytip-result: restored$' <<<"$OUT"; check "reports restored after a roll back" $?
 reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/lock-dir-on-reload"; run_add "SUPER + SHIFT + K"
 chmod u+w "$tmp/xdg/hypr"; grep -q '^keytip-result: not-restored$' <<<"$OUT"; check "reports not-restored when the file could not be put back" $?
+
+# The 1.0.7 review: "restored" must be true of Hyprland too, not only of the file.
+reset; after_k; touch "$tmp/fake/reload-fails"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged && grep -q '^keytip-result: restored$' <<<"$OUT" && [[ $(cat "$tmp/fake/reload-count") -ge 2 ]] \
+  && jq -e 'all(.[]; .modmask != 65)' "$tmp/fake/binds.json" >/dev/null; check "restored means Hyprland reloaded the file and the shortcut is gone" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails-always"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged && grep -q '^keytip-result: restored-unconfirmed$' <<<"$OUT" && ! grep -q 'bindings.lua restored' <<<"$OUT" && grep -q 'hyprctl reload' <<<"$OUT"; check "a reload that fails while rolling back is not reported as restored" $?
+
+reset; after_k; touch "$tmp/fake/hang-reload-always"; HT=1 run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged && grep -q '^keytip-result: restored-unconfirmed$' <<<"$OUT"; check "a reload that never answers while rolling back is not reported as restored" $?
+
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/stay-live"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged && grep -q '^keytip-result: restored-unconfirmed$' <<<"$OUT"; check "a shortcut that is still live after the roll back is not reported as restored" $?
+
+reset; after_k; echo "line 3: syntax error" >"$tmp/fake/errors"; touch "$tmp/fake/reload-fails-always"; run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged && grep -q '^keytip-result: restored-unconfirmed$' <<<"$OUT"; check "a rejected binding whose rollback reload also fails is not reported as restored" $?
+
+# The 1.0.7 review: a recovery copy is durable only after the file AND the
+# directories that name it are flushed, and only then may anything be removed.
+# A sync that records what it was asked to flush shows the order.
+reset; after_k; touch "$tmp/fake/edit-before-append-swap"
+cat >"$tmp/bin/sync" <<SH
+#!/bin/bash
+echo "sync \$*" >>"\$FAKE/ops"
+exec $(command -v sync) "\$@"
+SH
+chmod +x "$tmp/bin/sync"
+cat >"$tmp/bin/rm" <<SH
+#!/bin/bash
+echo "rm \$*" >>"\$FAKE/ops"
+exec $(command -v rm) "\$@"
+SH
+chmod +x "$tmp/bin/rm"
+run_add "SUPER + SHIFT + K"; rc=$?
+rm -f "$tmp/bin/sync" "$tmp/bin/rm"
+b=$(ls -d "$tmp/state/peter.keytip"/change.* | head -1)
+# the sync that names latest-edit.lua must also name the recovery directory, the state directory and its parent
+syncline=$(grep -n "^sync .*latest-edit.lua" "$tmp/fake/ops" | head -1 | cut -d: -f1)
+((rc == 0)) && [[ -n $syncline ]] && sed -n "${syncline}p" "$tmp/fake/ops" | grep -qF "$b " && sed -n "${syncline}p" "$tmp/fake/ops" | grep -qF "$tmp/state/peter.keytip " \
+  && sed -n "${syncline}p" "$tmp/fake/ops" | grep -qF "$tmp/state"; check "the displaced save is flushed together with its directory and the directories above it" $?
+# the very first recovery directory is flushed too
+grep -q "^sync .*$b" "$tmp/fake/ops"; check "the recovery directory itself is flushed" $?
+
+# a flush of the recovery copy that fails keeps the displaced file and stops
+reset; after_k; touch "$tmp/fake/edit-before-append-swap"
+cat >"$tmp/bin/sync" <<SH
+#!/bin/bash
+# fail only the flush of the recovery copy of a displaced save
+if [[ \$* == *latest-edit* ]]; then exit 1; fi
+exec $(command -v sync) "\$@"
+SH
+chmod +x "$tmp/bin/sync"
+run_add "SUPER + SHIFT + K"; rc=$?
+rm -f "$tmp/bin/sync"
+# the displaced save is then the only copy: it stays beside bindings.lua, and nothing is deleted
+((rc == 1)) && grep -q 'Saved in the window' "$tmp"/xdg/hypr/bindings.lua.keytip.* && grep -q 'latest-edit' <<<"$OUT"; check "when the recovery copy cannot be flushed the displaced save is kept, not deleted" $?
+
+# Several new directory levels at once: every one of them is flushed.
+reset; after_k
+cat >"$tmp/bin/sync" <<SH
+#!/bin/bash
+echo "sync \$*" >>"\$FAKE/ops"
+exec $(command -v sync) "\$@"
+SH
+chmod +x "$tmp/bin/sync"
+SH="$tmp/state/a/b" run_add "SUPER + SHIFT + K"; rc=$?
+rm -f "$tmp/bin/sync"
+first=$(head -1 "$tmp/fake/ops")
+# the sync line is "sync <files> <op> <state> <state parents up to the existing one>"
+{ ((rc == 0)); } && [[ " $first " == *" $tmp/state/a/b "* && " $first " == *" $tmp/state/a "* && " $first " == *" $tmp/state "* ]]; check "every newly created directory level is flushed, up to the one that already existed" $?
+
+# Output from Hyprland that is not a list of binds is no answer, never "not bound".
+reset; after_k; touch "$tmp/fake/reload-fails" "$tmp/fake/garbage-binds"
+run_add "SUPER + SHIFT + K"; rc=$?
+((rc == 1)) && unchanged && ! grep -q '^keytip-result: restored$' <<<"$OUT"; check "unexpected output from hyprctl binds is not taken as a confirmation" $?
 
 # The 1.0.6 review: when an exchange hands back a save, that file is the only
 # copy of it. No later failure may delete it while the stale build stays live.

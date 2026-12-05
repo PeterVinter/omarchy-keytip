@@ -187,7 +187,16 @@ swap_in() {
   cur=$(mktemp "$target.keytip.XXXXXX") || return 1
   expect=$(mktemp "$target.keytip.XXXXXX") || { rm -f "$cur"; return 1; }
   tmpf= made= basef=
-  clean() { rm -f "$cur" "$expect" "$tmpf" "$made" "$basef"; }
+  # Once a file has been handed back by an exchange it is the only copy of
+  # somebody's save. It is copied to $op/latest-edit.lua the moment it arrives
+  # (see "displaced" below); until that copy exists, clean() must not delete it,
+  # and no exit path may skip the copy.
+  local displaced=0 saved=0
+  clean() {
+    rm -f "$expect" "$tmpf" "$made" "$basef"
+    if ((displaced && !saved)); then return 0; fi # the only copy: keep it where it is
+    rm -f "$cur"
+  }
 
   # Read the file and what the file system says about it, twice around the
   # copy: if anything changed in between, read again.
@@ -226,7 +235,6 @@ swap_in() {
     cp -p -- "$tmpf" "$made" || { clean; return 1; }
     made_meta=$(file_meta "$tmpf") || { clean; return 1; }
     if ! mv --exchange "$tmpf" "$target" 2>/dev/null; then
-      ((try > 1)) && cp -p "$cur" "$op/latest-edit.lua"
       clean
       return 1
     fi
@@ -244,14 +252,27 @@ swap_in() {
     # A save or an access change slipped in. It is in $tmpf; the file now holds
     # $made. Build again from $tmpf (content and metadata), and expect to find
     # $made, the very file we put there, when swapping.
-    rm -f "$cur" "$expect" "$basef"
+    rm -f "$expect" "$basef"
+    [[ $cur == "$tmpf" ]] || rm -f "$cur"
     cur=$tmpf
     expect=$made
     expect_meta=$made_meta
     tmpf= made= basef=
+    # The displaced file is the only copy of that save. Put a durable copy in the
+    # recovery directory NOW, before any step that can fail, so that every way
+    # out of this function (a failed mktemp, cp, builder, sync or exchange, or
+    # running out of rounds) leaves the save recoverable. The copy is only a
+    # copy: the run goes on, and the file is cleaned up when it is safe to.
+    displaced=1 saved=0
+    if cp -p -- "$cur" "$op/latest-edit.lua" && sync -- "$op/latest-edit.lua" 2>/dev/null; then
+      saved=1
+    else
+      echo "keytip: could not copy the newest save into $op; it stays in $cur" >&2
+      return 1
+    fi
   done
-  # Ten rounds without a quiet moment: give up and say so. The latest edit is in $cur.
-  cp -p "$cur" "$op/latest-edit.lua"
+  # Ten rounds without a quiet moment: give up and say so. The latest edit is in
+  # $op/latest-edit.lua.
   clean
   return 1
 }
@@ -300,6 +321,7 @@ case $? in
   ;;
 *)
   ((swap_touched)) && result=not-restored
+  [[ -e $op/latest-edit.lua ]] && echo "keytip: the newest save found in $file is kept in $op/latest-edit.lua" >&2
   fail "could not write $file (recovery files: $op)"
   ;;
 esac

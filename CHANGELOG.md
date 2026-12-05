@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.7
+
+Fixes the Medium finding from the review of 1.0.6 (`add-binding`): a displaced file is the only copy of a save.
+
+- **Class: every exit after a displacement.** When the atomic exchange hands back a file that is not the one Keytip expected, that file is the only copy of somebody's save (the live file holds Keytip's build). In 1.0.6 only two of the ways out kept it (a failed exchange and running out of rounds); a failed `mktemp`, `cp`, `sync` or builder in the next round ran the cleanup, which deleted it while the stale build stayed live. Now a durable copy is written to `latest-edit.lua` in the run's recovery folder (and flushed) the moment the file arrives, before any step that can fail, and the cleanup refuses to delete a displaced file whose copy is not yet in place. There is no exit path left that skips it. The error names `latest-edit.lua` and the result is `not-restored`, as before.
+- Tests (6 new): the next exchange fails after a save was displaced (publishing and rolling back), and `cp`, `mktemp` and `sync` each fail right after the displacement. Four of them fail on 1.0.6; the roll back variants and the loop-exhaustion case already kept the file and pass on both.
+
 ## 1.0.6
 
 Fixes the Medium finding from the review of 1.0.5 (`add-binding`): identical bytes are not an identical file.

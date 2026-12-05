@@ -8,6 +8,7 @@
   "saved": "%1 now opens %2",
   "error.unchanged": "Could not add the shortcut. bindings.lua is unchanged.",
   "error.restored": "Could not add the shortcut. bindings.lua was put back.",
+  "error.restoredunconfirmed": "Could not add the shortcut. bindings.lua was put back, but Hyprland did not confirm it: the shortcut may stay active until you run 'hyprctl reload'.",
   "error.notrestored": "Could not add the shortcut, and bindings.lua was NOT put back. Remove the lines marked 'added by Keytip'.",
   "error.unknown": "Could not add the shortcut. Check bindings.lua."
 }

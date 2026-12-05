@@ -14,8 +14,15 @@
 # Runs are also serialised with a lock, so two runs never share a file.
 #
 # Exit: 0 added, 1 refused or rolled back. On failure the last line on stdout
-# is   keytip-result: unchanged | restored | not-restored   so the caller can
-# say what is true about bindings.lua.
+# is   keytip-result: unchanged | restored | restored-unconfirmed | not-restored
+# so the caller can say what is true about bindings.lua and about Hyprland:
+#   restored              the file is back AND Hyprland reloaded it AND the
+#                         new shortcut is no longer live
+#   restored-unconfirmed  the file is back, but Hyprland did not confirm it
+#                         (the reload failed or it did not answer, or the
+#                         shortcut is still live): it may stay active until
+#                         Hyprland reloads
+#   not-restored          the file could not be put back
 
 keys=$1
 name=$2
@@ -52,7 +59,19 @@ hypr() { timeout "${KEYTIP_HYPRCTL_TIMEOUT:-10}" hyprctl "$@"; }
 # One Keytip change at a time. Nothing else writes the file under this lock
 # (an editor can, and that is what the swap below is built for), but two runs
 # of this script must never share a backup or race each other's reload.
+# mkdir -p can create several levels at once; every new directory has an entry
+# in its parent that must reach the disk too, so remember where the existing
+# part of the path ends.
+anchor=$state
+while [[ ! -d $anchor && $anchor != / && $anchor != . ]]; do anchor=$(dirname -- "$anchor"); done
 mkdir -p "$state" || fail "no state directory"
+flush_dirs=()
+d=$state
+while :; do
+  flush_dirs+=("$d")
+  [[ $d == "$anchor" || $d == / || $d == . ]] && break
+  d=$(dirname -- "$d")
+done
 exec 9>"$state/lock" || fail "no lock file"
 flock -w 30 9 || fail "another Keytip change is still running"
 
@@ -78,8 +97,9 @@ done
 bind_is_live() {
   local live
   live=$(hypr binds -j 2>/dev/null) || return 2
+  # Anything but a list of binds is no answer: it must never read as "not bound".
   jq -e --argjson mask "$mask" --arg key "$key" \
-    'type == "array" and any(.[]; .modmask == $mask and ((.key | ascii_downcase) == $key))' \
+    'if type != "array" then error("not a list") else any(.[]; .modmask == $mask and ((.key | tostring | ascii_downcase) == $key)) end' \
     <<<"$live" >/dev/null 2>&1
   case $? in
   0) return 0 ;;
@@ -111,6 +131,18 @@ op=$(mktemp -d "$state/change.XXXXXX") || fail "no recovery directory"
 backup="$op/bindings.lua.before"
 written="$op/bindings.lua.written"
 trap 'rm -f "$written"' EXIT
+
+# A recovery copy counts only once it will survive a crash: fsync of the file
+# flushes its data, but the directory entry that names it lives in the
+# directory, and the new directory's own entry in its parent. So flush the files,
+# the recovery directory, the state directory and every directory above it that
+# this run created, up to the first one that already existed. Nothing may be
+# deleted on the strength of a copy that has not been through this, and a
+# failed flush is a failure, never ignored.
+durable() { # file...
+  sync -- "$@" "$op" "${flush_dirs[@]}" 2>/dev/null
+}
+durable || fail "could not flush the recovery directory to disk"
 
 swap_touched=0
 
@@ -239,11 +271,14 @@ swap_in() {
       return 1
     fi
     swap_touched=1
+    # The exchange is a directory change: flush it, so that what we report
+    # about the file is also what is there after a crash.
+    sync -- "$(dirname -- "$target")" 2>/dev/null || echo "keytip: could not flush $(dirname -- "$target") to disk" >&2
     # $tmpf now holds what was in the file at the moment of the swap. Accept it
     # only if it is exactly what we expected there, bytes and file alike.
     if cmp -s "$tmpf" "$expect" && [[ $(file_meta "$tmpf") == "$expect_meta" ]]; then
-      [[ -n $base_out ]] && cp -p "$basef" "$base_out"
-      [[ -n $made_out ]] && cp -p "$made" "$made_out"
+      if [[ -n $base_out ]]; then cp -p "$basef" "$base_out" && durable "$base_out" || { clean; return 1; }; fi
+      if [[ -n $made_out ]]; then cp -p "$made" "$made_out" && durable "$made_out" || { clean; return 1; }; fi
       clean
       ((giving)) && return 4
       ((refused)) && return 3
@@ -264,7 +299,7 @@ swap_in() {
     # running out of rounds) leaves the save recoverable. The copy is only a
     # copy: the run goes on, and the file is cleaned up when it is safe to.
     displaced=1 saved=0
-    if cp -p -- "$cur" "$op/latest-edit.lua" && sync -- "$op/latest-edit.lua" 2>/dev/null; then
+    if cp -p -- "$cur" "$op/latest-edit.lua" && durable "$op/latest-edit.lua"; then
       saved=1
     else
       echo "keytip: could not copy the newest save into $op; it stays in $cur" >&2
@@ -330,15 +365,37 @@ result=not-restored
 restore() {
   swap_in build_restore "" "" || return 1
   ! grep -qxF "$line" "$(readlink -f "$file")" || return 1
-  hypr reload >/dev/null 2>&1
   return 0
 }
 
-# Roll back, then say what is true: restored, or not.
+# The file is back; is Hyprland back too? It must reload the file (retried, a
+# busy compositor can miss one) and then stop reporting the new shortcut. Only
+# a clear "not bound" answer counts: no answer is not a confirmation.
+confirm_unbound() {
+  local try
+  for try in 1 2 3; do
+    hypr reload >/dev/null 2>&1 && break
+    ((try == 3)) && return 1
+    sleep 0.3
+  done
+  for try in 1 2 3 4 5; do
+    bind_is_live
+    (($? == 1)) && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# Roll back, then say what is true: restored, restored but not confirmed by
+# Hyprland, or not.
 undo_and_fail() {
   if restore; then
-    result=restored
-    fail "$1; bindings.lua restored"
+    if confirm_unbound; then
+      result=restored
+      fail "$1; bindings.lua restored"
+    fi
+    result=restored-unconfirmed
+    fail "$1; bindings.lua was put back, but Hyprland did not confirm it, so the shortcut may stay active until Hyprland reloads (run: hyprctl reload)"
   fi
   fail "$1; could NOT restore bindings.lua. Remove the lines marked \"added by Keytip\" by hand (backup: $backup)"
 }

@@ -204,14 +204,14 @@ Item {
   }
 
   // What add-binding says is true about bindings.lua after a failure:
-  // "unchanged" | "restored" | "not-restored" ("" if it said nothing).
+  // "unchanged" | "restored" | "restored-unconfirmed" | "not-restored" ("" if it said nothing).
   property string addResult: ""
 
   Process {
     id: add
     stdout: StdioCollector {
       onStreamFinished: {
-        var m = /keytip-result: (unchanged|restored|not-restored)/.exec(this.text)
+        var m = /keytip-result: (unchanged|restored-unconfirmed|restored|not-restored)/.exec(this.text)
         root.addResult = m ? m[1] : ""
       }
     }
@@ -358,6 +358,7 @@ Item {
               : root.mode === "saved" ? strings.t("saved").arg(root.savedKeys).arg(root.appName)
               : root.addResult === "unchanged" ? strings.t("error.unchanged")
               : root.addResult === "restored" ? strings.t("error.restored")
+              : root.addResult === "restored-unconfirmed" ? strings.t("error.restoredunconfirmed")
               : root.addResult === "not-restored" ? strings.t("error.notrestored")
               : strings.t("error.unknown")
           }

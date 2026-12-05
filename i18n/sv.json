@@ -8,6 +8,7 @@
   "saved": "%1 öppnar nu %2",
   "error.unchanged": "Kunde inte lägga till genvägen. bindings.lua är oförändrad.",
   "error.restored": "Kunde inte lägga till genvägen. bindings.lua är återställd.",
+  "error.restoredunconfirmed": "Kunde inte lägga till genvägen. bindings.lua är återställd, men Hyprland bekräftade det inte: genvägen kan vara aktiv tills du kör 'hyprctl reload'.",
   "error.notrestored": "Kunde inte lägga till genvägen, och bindings.lua kunde INTE återställas. Ta bort raderna märkta 'added by Keytip'.",
   "error.unknown": "Kunde inte lägga till genvägen. Kontrollera bindings.lua."
 }
